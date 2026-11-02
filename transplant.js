@@ -1,14 +1,18 @@
 #!/usr/bin/env node
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { spawn, spawnSync } from 'node:child_process'
 import { createDecipheriv, createHash, pbkdf2Sync, randomUUID } from 'node:crypto'
 import { constants, createReadStream, readFileSync, readdirSync, realpathSync } from 'node:fs'
-import { copyFile, link, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, rmdir, stat, unlink, writeFile } from 'node:fs/promises'
+import { copyFile, link, lstat, mkdir, mkdtemp, open, readdir, readFile as readBytes, readlink, realpath, rename, rm, rmdir, stat, unlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import readline from 'node:readline'
 import { fileURLToPath } from 'node:url'
+import { getHeapStatistics } from 'node:v8'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
+const VERSION = JSON.parse(readFileSync(path.join(HERE, 'package.json'), 'utf8')).version
+const OLDER_MOVE = 'An older version started this move. Finish it with npx claude-transplant@4.1.6 finish'
 const TYPES = new Set(['user', 'assistant', 'attachment', 'system', 'progress'])
 const UUID_PATTERN = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 const UUID = new RegExp(`^${UUID_PATTERN}$`, 'i')
@@ -22,19 +26,24 @@ const TASK_STATE_KEYS = ['recordedSkips', 'runRetries']
 const PARENT_MISSING = 'parent Desktop record is absent from the target and move'
 const TASK_FAMILY_BLOCKED = 'scheduled task family blocked by'
 const desktopExecutable = (file) => typeof file === 'string' && file.endsWith('/Claude.app/Contents/MacOS/Claude')
-const RESTART_BUDGET = 30_000
+const SHUTDOWN_WAIT = 30_000
 const REOPEN_RESERVE = 8_000
+const STALL_WAIT = 60_000
+const localActivity = new AsyncLocalStorage()
+const productive = () => localActivity.getStore()?.progress()
+const readFile = async (...args) => { const data = await readBytes(...args); productive(); return data }
 const LABEL = 'io.github.vitaliyhayda.claude-transplant'
 const SEMANTIC_VERSION = 3
-const CACHE_VERSION = 11
+const CACHE_VERSION = 13
 const ARTIFACT_BYTES = 512 * 1024 * 1024
 const ARTIFACT_LINE_BYTES = 16 * 1024 * 1024
 const RESTART_LOG_BYTES = 1024 * 1024
 const RUNTIME_KEYS = ['slug', 'promptId', 'parentUuid', 'version', 'cwd', 'gitBranch']
 const MESSAGE_RUNTIME_KEYS = ['id', 'usage', 'diagnostics', 'stop_reason', 'stop_sequence', 'stop_details']
-const RECORD_RUNTIME_KEYS = ['lastActivityAt', 'lastFocusedAt', 'completedTurns', 'error', 'errorAt', 'priorErrorMark', 'lastSpawnRootDetected', 'promptAppendSnapshot', 'reportFindingsCard', 'scratchPromptRecents', 'writtenBranches', 'prs']
-const SNAPSHOT_KEYS = ['sessionId', 'cliSessionId', 'cwd', 'originCwd', 'title', 'isArchived', 'isStarred']
-const snapshotOf = (record) => record && typeof record === 'object' ? Object.fromEntries(SNAPSHOT_KEYS.filter((key) => Object.hasOwn(record, key)).map((key) => [key, record[key]])) : record
+const ACCOUNT_ERROR_KEYS = ['error', 'errorAt', 'priorErrorMark']
+const RECORD_RUNTIME_KEYS = ['lastActivityAt', 'lastFocusedAt', 'completedTurns', ...ACCOUNT_ERROR_KEYS, 'lastSpawnRootDetected', 'promptAppendSnapshot', 'reportFindingsCard', 'scratchPromptRecents', 'writtenBranches', 'prs']
+const DURABLE_RECORD_KEYS = ['title', 'isArchived', 'isStarred']
+const recordSnapshot = record => Object.fromEntries(['sessionId', 'cliSessionId', 'cwd', 'originCwd', ...DURABLE_RECORD_KEYS].filter(key => Object.hasOwn(record, key)).map(key => [key, record[key]]))
 const REMOTE_TAGS = new Set(['remote-control-sdk', 'remote-control-repl'])
 const HELP = `claude-transplant   move Claude Code history between accounts
 
@@ -57,6 +66,75 @@ const HELP = `claude-transplant   move Claude Code history between accounts
 `
 
 const sha = (data) => createHash('sha256').update(data).digest('hex')
+const memoryTarget = total => Math.floor(total * 0.2)
+export const menubarHeapMiB = (total = os.totalmem(), heap = getHeapStatistics().heap_size_limit) => Math.max(Math.ceil(heap / 1024 / 1024), Math.floor(memoryTarget(total) * 0.65 / 1024 / 1024))
+const memoryErrorCode = error => error.code === 'ERR_STRING_TOO_LONG' || error instanceof RangeError && error.message === 'Invalid string length' ? 'CLOUD_PARSER_LIMIT' : error.code
+export function memoryBudget(io = {}) {
+  const limit = memoryTarget(io.total ?? os.totalmem())
+  const heap = io.heap ?? getHeapStatistics().heap_size_limit
+  const usage = io.usage ?? (() => process.memoryUsage())
+  const available = io.available ?? (() => process.availableMemory?.() ?? os.freemem())
+  const platform = io.platform ?? process.platform, now = io.now ?? Date.now
+  const probe = io.pressure ?? (() => {
+    const result = spawnSync('/usr/sbin/sysctl', ['-n', 'kern.memorystatus_vm_pressure_level'], { encoding: 'utf8', timeout: 1000, maxBuffer: 1024 })
+    return result.status === 0 ? Number(result.stdout.trim()) : null
+  })
+  let sampledAt = -Infinity, level = null
+  const pressure = () => {
+    if (platform !== 'darwin') return null
+    const at = now()
+    if (at < sampledAt || at - sampledAt >= 1000) {
+      sampledAt = at
+      try { const value = probe(); level = [1, 2, 4].includes(value) ? value : null } catch { level = null }
+      sampledAt = now()
+    }
+    return level
+  }
+  let reserved = 0
+  const remaining = () => {
+    const { rss, heapUsed } = usage()
+    return Math.max(0, Math.min(limit - rss, heap - heapUsed) * 0.8 - reserved)
+  }
+  const check = (bytes = 0) => {
+    const level = pressure()
+    if (level === 4 || level === null && bytes >= Math.max(0, available() * 0.8 - reserved)) throw Object.assign(new Error('Waiting for memory to verify history'), { code: 'CLOUD_MEMORY_PRESSURE' })
+    const room = remaining()
+    if (bytes > room || room === 0) throw Object.assign(new Error('This operation exceeded its memory budget'), { code: 'CLOUD_MEMORY_BUDGET' })
+  }
+  return {
+    limit, heap, signature: `${limit}:${heap}:${process.versions.node}`, check,
+    parallel: () => {
+      const { rss, heapUsed } = usage()
+      const level = pressure(), used = Math.max((rss + reserved) / limit, (heapUsed + reserved) / heap)
+      if (level === 2 || level === 4 || platform === 'darwin' && level === null) return 1
+      return used < 0.5 && (level === 1 || available() > Math.min(512 * 1024 * 1024, limit / 4)) ? 8 : used < 0.75 ? 2 : 1
+    },
+    read: async response => {
+      const chunks = []
+      let bytes = 0
+      try {
+        check()
+        if (response.body) for await (const chunk of response.body) {
+          check(chunk.byteLength * 4)
+          reserved += chunk.byteLength * 4
+          bytes += chunk.byteLength
+          chunks.push(chunk)
+        }
+        const text = Buffer.concat(chunks, bytes).toString('utf8')
+        const value = text ? JSON.parse(text) : null
+        check()
+        return value
+      } catch (error) {
+        if (memoryErrorCode(error) === 'CLOUD_PARSER_LIMIT') error.code = 'CLOUD_PARSER_LIMIT'
+        throw error
+      } finally { reserved -= bytes * 4 }
+    }
+  }
+}
+let sharedMemory
+const operationMemory = () => sharedMemory ??= memoryBudget()
+const selectedMemory = options => options.memory ?? options.cloud?.memory ?? operationMemory()
+const memorySignature = memory => memory.signature ?? `${memory.limit ?? operationMemory().limit}:${memory.heap ?? operationMemory().heap}:${process.versions.node}`
 let artifactEngineHash
 const artifactEngine = () => artifactEngineHash ??= sha(readFileSync(fileURLToPath(import.meta.url)))
 const sortKeys = (v) => Array.isArray(v) ? v.map(sortKeys) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sortKeys(v[k])])) : v
@@ -77,7 +155,7 @@ const sourceProgress = source => source ? { sourceId: `${source.account}/${sourc
 const retryableCode = code => ['RESTART_PLAN_CHANGED', 'RESTART_APPROVAL_CHANGED', 'QUIT_UNCONFIRMED', 'REOPEN_FAILED'].includes(code)
 const loginLabel = (row) => accountLabel(row).split(' · ')[0]
 const openCloudChecks = (receipt) => (receipt.cloudChecks ?? []).filter((check) => !['complete', 'cancelled', 'blocked-local'].includes(check.status))
-const actionableCloudFailure = (receipt, row) => row.cloudAccount && !row.blockedByLocal?.length && receiptCloudCheck(receipt, { account: row.cloudAccount, org: row.cloudOrg })?.status !== 'cancelled'
+const actionableCloudFailure = (receipt, row) => row.cloudAccount && !keptCopy(receipt)(row) && !row.blockedByLocal?.length && receiptCloudCheck(receipt, { account: row.cloudAccount, org: row.cloudOrg })?.status !== 'cancelled'
 const cloudCheckLabels = (receipt) => [...new Set(openCloudChecks(receipt).map((check) => check.label))]
 const waitingSessions = (receipt) => [...new Map([
   ...(receipt.held ?? []).map(row => ({ id: row.id, title: row.title, localId: row.id, recordId: row.recordId })),
@@ -86,11 +164,12 @@ const waitingSessions = (receipt) => [...new Map([
 const heldCount = (held = []) => new Set(held.flatMap(row => row.sources?.map(source => source.file ?? `${source.account}/${source.org}/${source.id}`) ?? [row.id])).size
 const cloudCancelToken = (file, check) => sha(stable({ file, account: check.account, org: check.org, sessionIds: check.sessionIds ? [...new Set(check.sessionIds)].sort() : null }))
 
-export function pendingPresentation(receipt, source, account, mode, table = [], scheduler = false, timeouts = new Map()) {
+export function pendingPresentation(receipt, source, account, mode, table = [], scheduler = false, timeouts = new Map(), identity = null) {
   const empty = { pendingState: null, pendingAction: null, pendingCount: null, pendingAutomatic: false }
   if (!source) return empty
+  if (mode === 'partial') return { ...empty, pendingState: 'partial', pendingAction: 'blocked', pendingCount: receiptSummary(receipt).notMoved.filter(row => sameAccount(row, source)).length }
   if (mode === 'recovery') return { ...empty, pendingState: 'interrupted', pendingAction: 'finish' }
-  if (mode === 'undo') return { ...empty, pendingState: 'undo', pendingAction: receipt.remoteUndoing?.length && !account.signedIn ? 'sign-in' : 'finish', pendingPartial: (receipt.remoteUndoing?.length ?? 0) < (receipt.remote?.length ?? 0) }
+  if (mode === 'undo') return { ...empty, pendingState: receipt.remoteUndoing?.length ? 'undo-login' : 'undo', pendingAction: receipt.remoteUndoing?.length && !account.signedIn ? 'sign-in' : 'finish', pendingPartial: (receipt.remoteUndoing?.length ?? 0) < (receipt.remote?.length ?? 0) }
   if (mode === 'local') {
     const held = (receipt.held ?? []).filter(row => row.sources.some(member => sameAccount(member, source)))
     const owned = table.filter(worker => worker.worker && worker.pid !== worker.desktopPid && held.some(row => ownsWorker(new Set(worker.ids), row.id, row.recordId)))
@@ -108,21 +187,22 @@ export function pendingPresentation(receipt, source, account, mode, table = [], 
   const ids = [...new Set(pending.map(row => row.id).filter(Boolean))]
   const archived = new Set((receipt.remote ?? []).filter(row => sameAccount(row, source)).map(row => remoteId(row.id)))
   const count = failures.some(row => !row.id) ? null : ids.length || (source.sessionIds ? source.sessionIds.filter(id => !archived.has(remoteId(id))).length : null)
-  const state = failures.length && !waiting.length && failures.every(row => row.code === 'CLOUD_CONTENT_UNSUPPORTED') ? 'unsupported'
-    : pending.length && pending.every(row => row.code === 'CLOUD_RESCUE_WORKER') ? 'worker'
-      : failures.length || waiting.some(row => row.code === 'CLOUD_RESCUE_WORKER') ? 'waiting' : waiting.length ? 'cloud-open' : 'cleanup'
-  const action = state === 'unsupported' ? 'blocked' : !account.signedIn ? 'sign-in' : state === 'worker' ? 'wait'
-    : waiting.length && canRestartWaiting({ cloudChecks: [source] }, table) ? 'restart' : 'wait'
-  return { pendingState: state, pendingAction: action, pendingCount: count, pendingAutomatic: state !== 'unsupported' }
+  const blocked = historyLimited(source)
+  const state = blocked ? failures.some(row => row.code === 'CLOUD_BUDGET_LIMIT') ? 'budget-limit' : failures.some(row => row.code === 'CLOUD_PARSER_LIMIT') ? 'parser-limit' : 'limit'
+    : failures.length && failures.every(row => row.code === 'CLOUD_AUTH_PENDING') ? 'login'
+    : failures.length && failures.every(row => row.code === 'CLOUD_MEMORY_PRESSURE') ? 'memory'
+    : failures.length || waiting.some(row => row.code === 'CLOUD_MEMORY_DEFERRED') ? 'waiting' : waiting.length ? 'cloud-open' : 'cleanup'
+  const action = blocked ? 'blocked' : !account.signedIn ? 'sign-in' : waiting.length && canRestartWaiting({ cloudChecks: [source] }, table) ? 'restart' : 'wait'
+  return { pendingState: state, pendingAction: action, pendingCount: count, pendingAutomatic: !blocked,
+    pendingRetryAt: account.signedIn && !blocked && state !== 'cloud-open' ? cloudRetryAt(receipt, source, identity) : null }
 }
-const legacyLocalFailures = (receipt) => receipt.localCancelledAt ? [] : (receipt.failed ?? []).filter(row => row.error === WORKER_OWNS && UUID.test(row.id ?? ''))
 const needsRecovery = (receipt) => Boolean(receipt.pending || receipt.retiring || receipt.finalizing || receipt.undoing || receipt.remotePending || receipt.remoteUndoing?.length)
 const recoveryFamilies = (receipt) => {
   const transfers = receipt.taskTransfers ?? [], checkpoint = receipt.appendCheckpoint
   if (!checkpoint) return transfers
   if (['sessions', 'superseded'].some(key => !Number.isSafeInteger(checkpoint[key]) || checkpoint[key] < 0 || checkpoint[key] > (receipt[key]?.length ?? 0)) || !Array.isArray(checkpoint.held)) throw new Error('invalid append checkpoint')
   if (receipt.undoing) return transfers
-  const offset = checkpoint.taskTransfers === undefined && !transfers.length ? 0 : checkpoint.taskTransfers
+  const offset = checkpoint.taskTransfers
   if (!Number.isSafeInteger(offset) || offset < 0 || offset > transfers.length) throw new Error('invalid append checkpoint')
   const committed = (receipt.sessions ?? []).slice(0, checkpoint.sessions).filter(row => row.taskFamily).map(row => [row.taskFamily, row.targetRecordId])
   const expected = transfers.slice(0, offset).flatMap(family => family.recordIds.map(id => [family.key, id]))
@@ -131,7 +211,11 @@ const recoveryFamilies = (receipt) => {
   return transfers.slice(offset)
 }
 const inspector = (paths, options) => options.inspect ?? options.io?.inspect ?? (() => options.processes ?? processTable(paths.claudeApp))
-const receiptOkay = (receipt) => receipt.verification?.ok !== false && !receipt.failed?.length
+const keptCopy = receipt => {
+  const linked = new Set((receipt.failed ?? []).filter(row => !row.cloudAccount).flatMap(row => (row.sources ?? []).flatMap(source => source.remoteIds ?? [])))
+  return row => row.code === 'CLOUD_UNPROVEN' && !row.blockedByLocal?.length && !linked.has(remoteId(row.id))
+}
+const receiptOkay = (receipt) => receipt.verification?.ok !== false && (receipt.failed ?? []).every(keptCopy(receipt))
 const finishOkay = (receipt) => receipt.verification?.ok !== false && !receipt.verification?.problems?.length &&
   !(receipt.failed ?? []).some(row => actionableCloudFailure(receipt, row)) && !(receipt.cloudError && openCloudChecks(receipt).length)
 const problemText = (problem) => `${problem.title ?? problem.id} | ${problem.check} verification failed`
@@ -393,13 +477,14 @@ export async function withDesktopRestart(plan, paths, work, report = () => {}, i
   const inspect = io.inspect ?? (() => processTable(paths.claudeApp))
   const safeInspect = () => { try { return inspect() } catch { return null } }
   const run = io.command ?? command
-  const budget = io.budget ?? RESTART_BUDGET
   const reserve = io.reserve ?? REOPEN_RESERVE
-  const started = now(), deadline = started + budget
-  const mutationDeadline = deadline - reserve
+  const started = now()
+  let lastProgress = now()
+  const activity = { progress: () => { lastProgress = now() } }
+  const shutdownWait = io.shutdownWait ?? SHUTDOWN_WAIT
   const file = path.join(paths.state, 'restart.json')
   const state = { at: stamp(), attemptId: randomUUID(), requestedAt: new Date().toISOString(), app: paths.claudeApp, desktop: plan.desktop, held: plan.held,
-    deadline: new Date(Date.now() + budget).toISOString(), outcome: 'closing' }
+    outcome: 'closing' }
   const origin = plan.receiptFile ?? (plan.selection ? path.join(paths.state, `${state.at}.json`) : null)
   const kind = plan.kind === 'undo' ? 'undo' : plan.resume || ['finish', 'recover'].includes(plan.kind) ? 'finish' : plan.kind === 'move' ? 'move' : 'restart'
   const diagnostic = (event, extra = {}) => appendRestartEvent(paths, { event, kind, attemptId: state.attemptId, at: new Date().toISOString(),
@@ -409,12 +494,12 @@ export async function withDesktopRestart(plan, paths, work, report = () => {}, i
   const save = () => saveJson(file, state)
   let nextInspection = -Infinity
   const check = (force = false) => {
-    if (now() >= mutationDeadline) throw Object.assign(new Error('Restart mutation deadline reached'), { code: 'RESTART_DEADLINE' })
+    if (now() - lastProgress >= (io.stallWait ?? STALL_WAIT)) throw Object.assign(new Error('The move stopped making progress'), { code: 'MOVE_STALLED' })
     if (!force && now() < nextInspection) return
     const possible = io.inspect || spawnSync('/usr/bin/pgrep', ['-x', 'Claude'], { stdio: 'ignore' }).status !== 1
     if (possible && appProcess(paths, inspect())) throw Object.assign(new Error('Claude Desktop reopened before the held move finished. Retry the move.'), { code: 'RESTART_REOPENED' })
     nextInspection = now() + 100
-    if (now() >= mutationDeadline) throw Object.assign(new Error('Restart mutation deadline reached'), { code: 'RESTART_DEADLINE' })
+    if (now() - lastProgress >= (io.stallWait ?? STALL_WAIT)) throw Object.assign(new Error('The move stopped making progress'), { code: 'MOVE_STALLED' })
   }
   await mkdir(paths.state, { recursive: true, mode: 0o700 })
   await save()
@@ -426,18 +511,20 @@ export async function withDesktopRestart(plan, paths, work, report = () => {}, i
     if (!desktop || restartFingerprint(desktop, live) !== plan.fingerprint) throw Object.assign(new Error('Open Claude sessions changed. Review the restart plan again.'), { code: 'RESTART_PLAN_CHANGED' })
     if (plan.held.some((held) => live.some((row) => row.worker && row.desktopPid !== desktop.pid && ownsWorker(new Set(row.ids), held.id, held.recordId)))) throw Object.assign(new Error('An external worker now owns a held session. No restart was started.'), { code: 'RESTART_EXTERNAL_WORKER' })
     report('desktop', 'Closing Claude Desktop', { live: true })
-    const quit = await run('/usr/bin/osascript', ['-e', `tell application ${JSON.stringify(paths.claudeApp)} to quit`], Math.max(0, mutationDeadline - now()))
-    const gone = quit.status === 0 && await waitFor(() => !inspect().some((row) => plan.members.some((prior) => processIdentity(prior) === processIdentity(row))), mutationDeadline, now, wait)
+    const shutdownDeadline = now() + shutdownWait
+    const quit = await run('/usr/bin/osascript', ['-e', `tell application ${JSON.stringify(paths.claudeApp)} to quit`], Math.max(0, shutdownDeadline - now()))
+    const gone = quit.status === 0 && await waitFor(() => !inspect().some((row) => plan.members.some((prior) => processIdentity(prior) === processIdentity(row))), shutdownDeadline, now, wait)
     if (!gone || quit.status !== 0) {
       state.outcome = quit.timedOut ? 'quit-timeout' : 'quit-not-confirmed'
       state.error = 'Claude Desktop did not confirm shutdown. Answer any native quit dialog yourself. Held records were not moved.'
     } else {
+      activity.progress()
       state.exitedAt = new Date().toISOString()
       state.outcome = 'moving'
       await save()
       await diagnostic('exited')
       check(true)
-      result = await work({ at: state.at, restart: state, check })
+      result = await localActivity.run(activity, () => work({ at: state.at, restart: state, check, progress: activity.progress }))
     }
   } catch (error) {
     failure = error
@@ -448,12 +535,12 @@ export async function withDesktopRestart(plan, paths, work, report = () => {}, i
     if (!remaining || !appProcess(paths, remaining)) {
       state.outcomeBeforeReopen = state.outcome
       state.outcome = 'reopening'
-      const remaining = deadline - now()
-      if (remaining <= 0) state.error ??= 'Restart exceeded its deadline. Claude Desktop was still sent a reopen request.'
-      const opening = (async () => run('/usr/bin/open', ['-g', '-a', paths.claudeApp], Math.max(1000, remaining)))()
+      const reopenDeadline = now() + reserve
+      const remaining = reopenDeadline - now()
+      const opening = (async () => run('/usr/bin/open', ['-g', '-a', paths.claudeApp], Math.max(1, remaining)))()
       try { report('reopen', 'Opening Claude Desktop', { live: true }) } catch {}
       const opened = await opening.catch(() => ({ status: null }))
-      const present = await waitFor(() => { const rows = safeInspect(); return rows && Boolean(appProcess(paths, rows)) }, deadline, now, wait)
+      const present = await waitFor(() => { const rows = safeInspect(); return rows && Boolean(appProcess(paths, rows)) }, reopenDeadline, now, wait)
       state.outcome = opened.status === 0 && present ? 'reopened' : 'reopen-failed'
       if (state.outcome === 'reopened') state.reopenedAt = new Date().toISOString()
       else state.error = 'Could not confirm Claude Desktop reopened. Reopen it manually.'
@@ -468,10 +555,10 @@ export async function withDesktopRestart(plan, paths, work, report = () => {}, i
       state.error = `Restart journal could not be saved: ${error.message}`
       failure ??= error
     }
-    const codes = new Set(['RESTART_DEADLINE', 'RESTART_REOPENED', 'RESTART_PLAN_CHANGED', 'RESTART_EXTERNAL_WORKER'])
+    const codes = new Set(['MOVE_STALLED', 'RESTART_REOPENED', 'RESTART_PLAN_CHANGED', 'RESTART_EXTERNAL_WORKER'])
     stopCode = failure ? codes.has(failure.code) ? failure.code : 'WORK_FAILED'
       : state.outcome === 'reopen-failed' ? 'REOPEN_FAILED' : (state.outcomeBeforeReopen ?? state.outcome).startsWith('quit-') ? 'QUIT_UNCONFIRMED'
-        : state.error ? 'RESTART_DEADLINE' : result?.ok === false ? 'WORK_REFUSED' : result ? 'COMPLETE' : 'NO_WORK'
+        : state.error ? 'WORK_FAILED' : result?.ok === false ? 'WORK_REFUSED' : result ? 'COMPLETE' : 'NO_WORK'
     await diagnostic('outcome', { receiptId: restartReceiptId(paths, origin ?? result?.file), outcome: state.outcome, stopCode,
       receiptCounts: result?.receipt ? { sessions: result.receipt.sessions?.length ?? null, failed: result.receipt.failed?.length ?? null, remote: result.receipt.remote?.length ?? null } : null })
     if (!failure) {
@@ -508,49 +595,79 @@ async function dirs(root) {
   return entries.filter((e) => e.isDirectory() && UUID.test(e.name)).map((e) => e.name).sort()
 }
 
-async function tree(root) {
+const mappedPath = async file => path.join(await realpath(path.dirname(file)), path.basename(file))
+const sameTree = (expected, current) => Boolean(current) && expected.fingerprint === current.fingerprint && (!expected.canonicalRoot || expected.canonicalRoot === current.canonicalRoot)
+
+async function tree(root, canonicalRoot) {
   const out = []
   const walk = async (dir) => {
+    const before = await lstat(dir, { bigint: true })
+    if (!before.isDirectory() || await realpath(dir) !== path.resolve(dir)) throw new Error(`unsupported entry ${path.join(root, path.relative(canonicalRoot, dir))}`)
     for (const e of (await readdir(dir, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
       const p = path.join(dir, e.name)
       if (e.isDirectory()) await walk(p)
-      else if (e.isFile()) out.push(p)
+      else if (e.isFile() || e.isSymbolicLink()) out.push(p)
       else throw new Error(`unsupported entry ${p}`)
     }
+    if (statIdentity(await lstat(dir, { bigint: true })) !== statIdentity(before) || await realpath(dir) !== path.resolve(dir)) throw new Error('sidecars changed while reading')
   }
-  if (await exists(root)) await walk(root)
+  const detail = await lstat(canonicalRoot).catch(error => { if (error.code === 'ENOENT') return null; throw error })
+  if (detail) await walk(canonicalRoot)
+  if (await mappedPath(root) !== canonicalRoot) throw new Error('sidecar root mapping changed while reading')
   return out
 }
 
-async function treeFingerprint(root, cache = null) {
-  const files = await tree(root)
-  const dependencies = await Promise.all(files.map(async (file) => ({ rel: path.relative(root, file), fingerprint: await fingerprint(file, cache) })))
-  return { files, fingerprint: sha(stable(dependencies)) }
+async function treeFingerprint(root) {
+  const canonicalRoot = await mappedPath(root)
+  const files = await tree(root, canonicalRoot)
+  const signatures = new Map()
+  const dependencies = await Promise.all(files.map(async (file) => {
+    const detail = await lstat(file, { bigint: true })
+    if (!detail.isFile() && !detail.isSymbolicLink()) throw new Error(`unsupported entry ${file}`)
+    const identity = statIdentity(detail)
+    signatures.set(file, identity)
+    const fingerprint = detail.isSymbolicLink() ? `link:${identity}:${sha(await readlink(file, { encoding: 'buffer' }))}` : identity
+    if (statIdentity(await lstat(file, { bigint: true })) !== identity) throw new Error('sidecars changed while reading')
+    return { rel: path.relative(canonicalRoot, file), fingerprint }
+  }))
+  if (await mappedPath(root) !== canonicalRoot) throw new Error('sidecar root mapping changed while reading')
+  return { files, signatures, fingerprint: sha(stable(dependencies)), canonicalRoot }
 }
 
 async function manifest(root, cache = null) {
-  const before = await treeFingerprint(root, cache)
+  const before = await treeFingerprint(root)
   const { files } = before
-  const prior = cache ? cacheLookup(cache, 'manifests', root, before.fingerprint) : null
-  if (prior) return manifestOf(prior.rows, before.fingerprint)
-  const rows = []
-  for (const file of files) {
-    const data = await readFile(file)
-    rows.push({ rel: path.relative(root, file), bytes: data.length, sha: sha(data) })
+  const signature = sha(stable([before.fingerprint, before.canonicalRoot]))
+  const prior = cache ? cacheLookup(cache, 'manifests', root, signature) : null
+  const rows = prior?.rows ?? []
+  if (!prior) for (const file of files) {
+    const detail = await lstat(file, { bigint: true })
+    if (statIdentity(detail) !== before.signatures.get(file)) throw new Error('sidecars changed while reading')
+    const rel = path.relative(before.canonicalRoot, file)
+    if (detail.isSymbolicLink()) {
+      const data = await readlink(file, { encoding: 'buffer' })
+      rows.push({ rel, bytes: data.length, sha: sha(data), type: 'symlink', resolved: path.resolve(path.dirname(file), data.toString('utf8')) })
+    } else {
+      const data = await readRegular(file, before.signatures.get(file))
+      rows.push({ rel, bytes: data.length, sha: sha(data) })
+    }
   }
-  if (cache) cacheStore(cache, 'manifests', root, before.fingerprint, { rows })
-  else if ((await treeFingerprint(root)).fingerprint !== before.fingerprint) throw new Error('sidecars changed while reading')
-  return manifestOf(rows, before.fingerprint)
+  if (!sameTree(before, await treeFingerprint(root))) throw new Error('sidecars changed while reading')
+  if (cache && !prior) cacheStore(cache, 'manifests', root, signature, { rows })
+  return manifestOf(rows, before.fingerprint, before.canonicalRoot)
 }
 
-function manifestOf(rows, fingerprint = null) {
+const sidecarIdentity = row => row.type === 'symlink' ? `link:${row.sha}:${row.resolved}` : row.sha
+
+function manifestOf(rows, fingerprint = null, canonicalRoot = null) {
   return {
-    set: new Set(rows.map((row) => `${row.rel}:${row.sha}`)),
+    set: new Set(rows.map((row) => `${row.rel}:${sidecarIdentity(row)}`)),
     rows,
     count: rows.length,
     bytes: rows.reduce((sum, row) => sum + row.bytes, 0),
     sha: sha(stable(rows)),
-    fingerprint
+    fingerprint,
+    canonicalRoot
   }
 }
 
@@ -622,38 +739,43 @@ export async function writeNew(file, text, created = () => {}) {
     await handle.writeFile(text)
     await created(await handle.stat())
     await link(temp, file)
+    productive()
   } finally {
     await handle.close()
     await unlink(temp).catch(() => {})
   }
 }
 
-async function quarantine(items, dest) {
+async function quarantine(items, dest, before = () => {}) {
   for (const p of items) {
     if (!(await exists(p))) continue
     await mkdir(dest, { recursive: true })
+    before()
     await rename(p, path.join(dest, path.basename(p)))
+    productive()
   }
 }
 
-const processAlive = (pid) => { try { return process.kill(pid, 0) } catch (error) { return error.code !== 'ESRCH' } }
-
 async function locked(paths, work) {
   await mkdir(paths.state, { recursive: true })
-  const lockDir = path.join(paths.state, 'lock.d'), owner = path.join(lockDir, String(process.pid))
-  const refuse = () => { throw Object.assign(new Error(`another run holds the lock (delete ${lockDir} if no run is active)`), { code: 'LOCK_BUSY' }) }
-  const created = await mkdir(lockDir).then(() => true, (error) => { if (error.code !== 'EEXIST') throw error; return false })
-  if (!created) {
-    const holder = (await readdir(lockDir).catch(() => []))[0]
-    if (holder === undefined || processAlive(Number(holder))) refuse()
-    await rmdir(path.join(lockDir, holder)).catch(refuse)
-  }
-  await mkdir(owner).catch(async (error) => { if (created) await rmdir(lockDir).catch(() => {}); throw error })
+  const lockFile = path.join(paths.state, 'lock')
+  const command = await exists('/usr/bin/lockf')
+    ? ['/usr/bin/lockf', '-k', '-s', '-w', '-t', '0', lockFile, '/bin/sh', '-c', 'printf ready; cat >/dev/null']
+    : ['/usr/bin/perl', '-MFcntl=:flock', '-e', 'open(my $lock, ">>", $ARGV[0]) or exit 73; flock($lock, LOCK_EX | LOCK_NB) or exit($!{EWOULDBLOCK} ? 75 : 73); $| = 1; print "ready"; 1 while <STDIN>;', lockFile]
+  const guard = spawn(command[0], command.slice(1), { stdio: ['pipe', 'pipe', 'pipe'] })
+  await new Promise((resolve, reject) => {
+    let ready = false
+    guard.stdout.once('data', () => { ready = true; resolve() })
+    guard.once('error', reject)
+    guard.once('exit', (code) => {
+      if (!ready) reject(Object.assign(new Error(code === 75 ? 'another run holds the lock' : `lock helper failed, exit ${code ?? 'unknown'}`), { code: code === 75 ? 'LOCK_BUSY' : 'LOCK_FAILED' }))
+    })
+  })
   try {
     return await work()
   } finally {
-    await rmdir(owner).catch(() => {})
-    await rmdir(lockDir).catch(() => {})
+    guard.stdin.end()
+    if (guard.exitCode === null) await new Promise((resolve) => guard.once('exit', resolve))
   }
 }
 
@@ -672,6 +794,7 @@ async function folderRecords(dir, snapshots = null, check = () => {}) {
     if (!record || typeof record !== 'object' || Array.isArray(record)) throw new Error(`unreadable Desktop record: ${file}`)
     if (snapshots && await fingerprint(file) !== signature) throw new Error(`Desktop record changed while reading: ${file}`)
     records.set(file, { signature, record })
+    productive()
   }
   if (snapshots && await fingerprint(dir) !== before) throw new Error(`Desktop folder changed while reading: ${dir}`)
   snapshots?.set(dir, { signature: before, records })
@@ -739,6 +862,8 @@ async function schedulerBusy(paths, namespaces, table = processTable(paths.claud
   return current.state !== 'known' || namespaces.some(row => sameAccount(row, current))
 }
 
+const coldBlocked = (record, owners) => owners.some(owner => owner.taskSessions.has(record.sessionId) || owner.taskSessions.registry?.scheduledTasks?.some(task => task.id === record.scheduledTaskId) ||
+  TASK_STATE_KEYS.some(key => Object.hasOwn(owner.taskSessions.registry?.[key] ?? {}, record.scheduledTaskId)))
 function taskFamilies(from, to, found) {
   const families = []
   for (const account of from) {
@@ -755,9 +880,12 @@ function taskFamilies(from, to, found) {
       seeds.add(`task:${task.id}`)
       connect(`task:${task.id}`, task.notifySessionId ? `record:${task.notifySessionId}` : `task:${task.id}`)
     }
-    for (const { record } of records) {
-      const key = `record:${record.sessionId}`
-      if (record.scheduledTaskId) { seeds.add(key); connect(key, `task:${record.scheduledTaskId}`) }
+    const coldRun = row => row.deletedTask && row.record.isArchived === true && !row.record.notifySessionId && !row.record.forkedFromSessionId &&
+      !records.some(other => [other.record.forkedFromSessionId, other.record.notifySessionId].includes(row.record.sessionId)) && !coldBlocked(row.record, [account, to])
+    for (const row of found) if (sameAccount(row.account, account)) row.coldRun = coldRun(row)
+    for (const row of records) {
+      const { record } = row, key = `record:${record.sessionId}`
+      if (record.scheduledTaskId && !coldRun(row)) { seeds.add(key); connect(key, `task:${record.scheduledTaskId}`) }
       if (record.notifySessionId) { seeds.add(key); connect(key, `record:${record.notifySessionId}`) }
       if (record.forkedFromSessionId) connect(key, `record:${record.forkedFromSessionId}`)
     }
@@ -773,16 +901,18 @@ function taskFamilies(from, to, found) {
       const family = { key: `${account.account}/${account.org}/${seed}`, from: accountRef(account), to: accountRef(to),
         sourceFile: account.taskFile, targetFile: to.taskFile, ids, recordIds, files: members.map(row => row.file), links: members.map(row => taskLinks(row.record)),
         routes: tasks.filter(task => ids.includes(task.id)).map(task => [task.id, task.notifySessionId ?? null]) }
+      const historical = !family.routes.length && members.every(row => row.record.isArchived === true && row.record.scheduledTaskId && !row.record.notifySessionId) &&
+        TASK_STATE_KEYS.every(key => ids.every(id => !Object.hasOwn(account.taskSessions.registry?.[key] ?? {}, id) && !Object.hasOwn(to.taskSessions.registry?.[key] ?? {}, id)))
       const twins = (to.taskSessions.registry?.scheduledTasks ?? []).filter(task => ids.includes(task.id))
       const twinProblem = twins.map(twin => {
         const source = tasks.find(task => task.id === twin.id)
         return source ? staleTaskProblem(source, twin, { source: account.taskSessions.registry, target: to.taskSessions.registry }, (to.allSessions ?? to.sessions).map(row => row.record), to.unreadable.length) : 'target scheduled task collision'
       }).find(Boolean)
       family.error = account.taskError ?? to.taskError ?? (account.unreadable.length ? 'unreadable scheduled task family member' :
-        ids.some(id => !tasks.some(task => task.id === id)) || recordIds.length !== members.length ? 'scheduled task family member missing' :
+        (!historical && ids.some(id => !tasks.some(task => task.id === id))) || recordIds.length !== members.length ? 'scheduled task family member missing' :
         twinProblem ?? ((to.taskSessions.registry?.scheduledTasks ?? []).some(task => !ids.includes(task.id) && recordIds.includes(task.notifySessionId)) ? 'target scheduled task collision' :
         taskStateConflict(taskState(account.taskSessions.registry, ids), taskState(to.taskSessions.registry, ids)) ? 'target scheduled task state collision' : null))
-      for (const row of members) row.taskFamily = family
+      for (const row of members) Object.assign(row, { taskFamily: family, coldRun: false })
       families.push(family)
     }
   }
@@ -914,6 +1044,7 @@ const plistValue = (file, key) => {
 async function binaryMatch(file, pattern) {
   let carry = ''
   for await (const chunk of createReadStream(file)) {
+    productive()
     const text = carry + chunk.toString('latin1')
     const match = text.match(pattern)
     if (match) return match[1]
@@ -958,7 +1089,7 @@ function desktopCookies(paths) {
     const value = plainHex ? Buffer.from(plainHex, 'hex').toString('utf8') : decryptCookie(host, Buffer.from(encryptedHex, 'hex'), key, version)
     if (value && !/[;\r\n]/.test(value)) values.set(name, value)
   }
-  if (!values.has('sessionKey')) throw new Error('Claude Desktop login cookie is missing')
+  if (!values.has('sessionKey')) throw Object.assign(new Error('Claude Desktop login is still updating'), { code: 'CLOUD_AUTH_PENDING' })
   return values
 }
 
@@ -972,6 +1103,7 @@ const remoteId = (id) => {
 }
 
 export async function cloudClient(paths, expected = null, io = {}) {
+  const memory = io.memory ?? operationMemory()
   const current = io.active ?? await signedIn(paths)
   if (current.state === 'logged-out') throw new Error('Claude Desktop is signed out')
   if (expected && current.state === 'known' && !sameLogin(expected, current)) throw new Error(`sign Claude Desktop into ${loginLabel(expected)}`)
@@ -989,24 +1121,24 @@ export async function cloudClient(paths, expected = null, io = {}) {
     'anthropic-beta': 'oauth-2025-04-20'
   }
   const raw = async (endpoint, options = {}, org = null) => {
+    memory.check()
     const response = await fetch(`https://claude.ai${endpoint}`, {
       ...options,
       headers: { ...baseHeaders, ...(org ? { 'x-organization-uuid': org } : {}), ...(options.headers ?? {}) },
       redirect: 'error',
       signal: options.signal ?? AbortSignal.timeout(15_000)
     })
-    if (!response.ok) throw new Error(`Claude ${endpoint.split('?')[0]} returned ${response.status}`)
+    if (!response.ok) throw Object.assign(new Error(`Claude ${endpoint.split('?')[0]} returned ${response.status}`), { code: response.status === 401 ? 'CLOUD_AUTH_PENDING' : 'CLOUD_HTTP_ERROR' })
     if (org && endpoint.startsWith('/v1/code/')) {
       const responseOrg = response.headers.get('anthropic-organization-id')
       if (responseOrg !== org) throw new Error('Claude Remote Control organization changed')
     }
     if (response.status === 204) return null
-    const text = await response.text()
-    return text ? JSON.parse(text) : null
+    return memory.read(response)
   }
   const account = await raw('/api/account')
   if (!UUID.test(account?.uuid ?? '')) throw new Error('Claude Desktop account could not be verified')
-  if (selected?.account && account.uuid !== selected.account) throw new Error(expected ? `sign Claude Desktop into ${loginLabel(expected)}` : 'Claude Desktop login is still updating. Try again in a moment.')
+  if (selected?.account && account.uuid !== selected.account) throw Object.assign(new Error(expected && !sameLogin(selected, current) ? `sign Claude Desktop into ${loginLabel(expected)}` : 'Claude Desktop login is still updating. Try again in a moment.'), { code: sameLogin(selected, current) ? 'CLOUD_AUTH_PENDING' : 'CLOUD_ACCOUNT_MISMATCH' })
   const organizations = await raw('/api/organizations')
   const preferredOrg = selected?.org ?? cookies.get('lastActiveOrg')
   const organization = Array.isArray(organizations) ? organizations.find((item) => item.uuid === preferredOrg) : null
@@ -1024,12 +1156,13 @@ export async function cloudClient(paths, expected = null, io = {}) {
     let cursor = null
     let lastSequence = null
     const seen = new Set()
-    for (let page = 0; page < 20; page++) {
+    for (let page = 0; page <= 2000; page++) {
       const query = new URLSearchParams({ limit: '500', sort_order: 'asc' })
       if (cursor) query.set('cursor', cursor)
       const body = await request(`/v1/code/sessions/${wireRemoteId(id)}/events?${query}`)
-      if (!Array.isArray(body?.data)) throw new Error('Remote Control history response changed')
+      if (!Array.isArray(body?.data) || body.data.length > 500) throw new Error('Remote Control history response changed')
       const data = body.data
+      if (out.length + data.length > 1_000_000) throw Object.assign(new Error('Remote Control history exceeded 1,000,000 events'), { code: 'CLOUD_HISTORY_LIMIT' })
       if (data.some((event) => !event || typeof event !== 'object' || typeof event.event_type !== 'string' || !event.payload || typeof event.payload !== 'object')) throw new Error('Remote Control event response changed')
       for (const event of data) {
         const sequence = typeof event.sequence_num === 'number' && Number.isSafeInteger(event.sequence_num) && event.sequence_num >= 0
@@ -1044,9 +1177,10 @@ export async function cloudClient(paths, expected = null, io = {}) {
       if (!cursor || seen.has(cursor)) throw new Error('Remote Control history cursor did not advance')
       seen.add(cursor)
     }
-    throw new Error('Remote Control history exceeded 10,000 events')
+    throw Object.assign(new Error('Remote Control history exceeded 1,000,000 events'), { code: 'CLOUD_HISTORY_LIMIT' })
   }
   return {
+    memory,
     account: account.uuid,
     org,
     list: async () => {
@@ -1064,6 +1198,7 @@ export async function cloudClient(paths, expected = null, io = {}) {
   }
 }
 
+const priorSessions = record => Array.isArray(record.priorCliSessionIds) ? record.priorCliSessionIds : []
 const desktopSession = (file, record) => ({
   file,
   id: UUID.test(record.cliSessionId ?? '') ? record.cliSessionId : null,
@@ -1102,6 +1237,12 @@ export async function accounts(paths, processes = null) {
     const stats = `${base}${unreadable.length ? ` | ${unreadable.length} unreadable` : ''}${taskError ? ' | task registry unreadable' : ''}`
     out.push({ account, org, dir, email, orgName, sessions, allSessions: sessions, unreadable, taskFile, taskSessions: scheduled, taskError, activeAt, focusedAt: Math.max(0, ...sessions.map((s) => s.focusedAt)), label, stats, active: false, signedIn: sameLogin({ account }, cur), identityState: cur.state })
   }
+  const sessions = out.flatMap(account => account.sessions)
+  const claims = Map.groupBy(sessions.flatMap(session => [...new Set([session.id, ...priorSessions(session.record)])]), id => id)
+  const parents = new Set(sessions.map(session => session.record.forkedFromSessionId))
+  const tasks = out.some(account => account.taskError) ? null : new Set(out.flatMap(account => (account.taskSessions.registry?.scheduledTasks ?? []).map(task => task.id)))
+  for (const session of sessions) Object.assign(session, { shared: claims.get(session.id).length > 1 || parents.has(session.record.sessionId),
+    deletedTask: Boolean(tasks && typeof session.record.scheduledTaskId === 'string' && !tasks.has(session.record.scheduledTaskId)) })
   const mine = out.filter((a) => a.account === cur.account)
   const chosen = mine.find((a) => a.org === cur.org)
   if (chosen) Object.assign(chosen, { active: true, stats: `${chosen.stats} | active` })
@@ -1131,6 +1272,7 @@ export async function scan(file) {
   const forked = new Map()
   let invalid = 0
   for (const line of raw.split('\n')) {
+    productive()
     const text = line.trim()
     if (!text) continue
     let e
@@ -1147,6 +1289,7 @@ async function load(file) {
   const entries = []
   let invalid = 0
   for (const line of raw.split('\n')) {
+    productive()
     const text = line.trim()
     if (!text) continue
     try {
@@ -1269,6 +1412,11 @@ export function semantic(entries, sessionId, invalid = 0) {
   return sha(stable({ rows, state: sessionState(entries, sessionId), invalid, conflicts: normalized.conflicts }))
 }
 
+const scanLineage = (ctx, transcript) => {
+  const forked = ctx.scans.get(transcript)?.forked ?? new Map()
+  return { forks: forked.size, lineage: [...new Set([...forked.values()].map(from => from.sessionId))] }
+}
+
 async function scanned(id, ctx, cwd = '', dependencies = null) {
   const file = locate(ctx.index, id, cwd)
   if (!file) return null
@@ -1283,8 +1431,8 @@ async function sidecars(transcript, id, cache = null) {
 }
 
 const sidecarsAgree = (a, b) => {
-  const files = new Map(a.rows.map((row) => [row.rel, row.sha]))
-  return b.rows.every((row) => !files.has(row.rel) || files.get(row.rel) === row.sha)
+  const files = new Map(a.rows.map((row) => [row.rel, sidecarIdentity(row)]))
+  return b.rows.every((row) => !files.has(row.rel) || files.get(row.rel) === sidecarIdentity(row))
 }
 
 async function origins(id, ctx, cwd = '') {
@@ -1322,13 +1470,90 @@ const lineageEvent = (entry) => {
 const eventIncluded = (a, b) => Boolean(b) && a.base === b.base && detailIncluded(a.detail, b.detail)
 
 const messageHash = (type, value) => sha(stable({ type, message: without(value, MESSAGE_RUNTIME_KEYS) }))
-const rescueTitle = (title) => `${(title || 'Untitled session').replace(/(?: · from Remote Control)+$/, '')} · from Remote Control`
+const queuedContent = (content, hash = messageHash('user', { role: 'user', content })) => {
+  if (typeof content === 'string') return { hash, textHash: hash }
+  if (Array.isArray(content) && content.length > 1 && content.every(block => block?.type === 'image' && block.source && typeof block.source === 'object' && !Array.isArray(block.source) ||
+    block?.type === 'text' && typeof block.text === 'string' && Object.keys(block).every(key => ['type', 'text'].includes(key)))) {
+    const text = content.filter(block => block.type === 'text')
+    if (text.length === 1) return { hash, textHash: messageHash('user', { role: 'user', content: text[0].text }), richHash: hash }
+  }
+  return { hash }
+}
+const queuedContentAgrees = (a, b) => (!a.hash || !b.hash || a.hash === b.hash || a.textHash && a.textHash === b.textHash) && (!a.richHash || !b.richHash || a.richHash === b.richHash)
+const uniqueBridgeOwners = owners => [...new Map(owners.map(owner => [stable(owner), owner])).values()]
 
-const conversation = (entries) => entries.flatMap((entry) => {
-  if (entry && ['user', 'assistant'].includes(entry.type) && entry.message) return [messageHash(entry.type, entry.message)]
-  if (entry?.type === 'attachment' && typeof entry.attachment?.prompt === 'string') return [messageHash('user', { role: 'user', content: entry.attachment.prompt })]
-  return []
-})
+export function conversation(entries, sessionId = null) {
+  const aliases = new Map(), output = [], unidentified = new Set(), consumedHashes = new Set()
+  const identity = value => typeof value === 'string' && value.length ? value : null
+  const root = node => {
+    let found = node
+    while (found.parent) found = found.parent
+    while (node.parent) { const next = node.parent; node.parent = found; node = next }
+    return found
+  }
+  const merge = (a, b) => {
+    if (a === b) return a
+    b.parent = a
+    a.bad ||= b.bad || !queuedContentAgrees(a, b) || Boolean(a.userHash && b.userHash && a.userHash !== b.userHash) || Boolean(a.consumedHash && b.consumedHash && a.consumedHash !== b.consumedHash) || Boolean(a.command && b.command && a.command !== b.command) || Boolean(a.delivery && b.delivery && a.delivery !== b.delivery)
+    a.mixed ||= b.mixed || Boolean(a.hash && b.hash && a.hash !== b.hash)
+    a.textHash ??= b.textHash
+    a.richHash ??= b.richHash
+    a.userHash ??= b.userHash
+    a.userFirst = Math.min(a.userFirst, b.userFirst)
+    a.consumedHash ??= b.consumedHash
+    a.hash ??= b.hash
+    a.command ??= b.command
+    a.delivery ??= b.delivery
+    a.first = Math.min(a.first, b.first)
+    return a
+  }
+  for (const entry of entries) {
+    let hash = null, command = null, delivery = null, eligible = false, bad = false, consumed = false, shape = {}
+    if (entry && ['user', 'assistant'].includes(entry.type) && entry.message) {
+      hash = messageHash(entry.type, entry.message)
+      eligible = true
+      if (entry.type === 'user') {
+        command = identity(entry.commandUuid) ?? identity(entry.uuid)
+        delivery = identity(entry.deliveryId)
+        if (entry.message.role === 'user' && Object.keys(entry.message).every(key => ['role', 'content', ...MESSAGE_RUNTIME_KEYS].includes(key))) shape = queuedContent(entry.message.content, hash)
+      }
+    } else if (entry?.type === 'attachment' && (typeof entry.attachment?.prompt === 'string' || sessionId && entry.attachment?.type === 'queued_command')) {
+      const prompt = entry.attachment.prompt
+      if (typeof prompt === 'string' || Array.isArray(prompt)) { shape = queuedContent(prompt); hash = shape.hash }
+      command = identity(entry.attachment.commandUuid) ?? identity(entry.attachment.source_uuid)
+      delivery = identity(entry.attachment.delivery_id)
+      eligible = typeof prompt === 'string'
+      bad = !hash
+    } else if (sessionId && entry?.type === 'queue-operation' && entry.sessionId === sessionId) {
+      command = identity(entry.commandUuid)
+      delivery = identity(entry.deliveryId)
+      consumed = entry.operation === 'remove' && entry.reason === 'absorbed_mid_turn'
+      if (typeof entry.content === 'string' || Array.isArray(entry.content)) { shape = queuedContent(entry.content); hash = shape.hash }
+      eligible = consumed && Boolean(hash) && Boolean(command || delivery)
+      if (eligible) consumedHashes.add(hash)
+      bad = consumed && Object.hasOwn(entry, 'content') && !hash || entry.operation === 'remove' && !consumed || ['cancel', 'dequeue'].includes(entry.operation)
+    } else continue
+    const own = entry.sessionId ?? sessionId
+    if (!sessionId || !command && !delivery) {
+      if (eligible) {
+        if (sessionId && own === sessionId && entry.type !== 'assistant') unidentified.add(output.length)
+        output.push(hash)
+      }
+      continue
+    }
+    const keys = [command && stable([own, 'command', command]), delivery && stable([own, 'delivery', delivery])].filter(Boolean)
+    let node = { ...shape, hash, command, delivery, bad, userHash: entry.type === 'user' ? hash : null, userFirst: entry.type === 'user' ? output.length : Infinity,
+      consumedHash: consumed && eligible ? hash : null, first: eligible ? output.length : Infinity }
+    for (const key of keys) if (aliases.has(key)) node = merge(root(aliases.get(key)), node)
+    for (const key of keys) aliases.set(key, node)
+    output.push(node)
+  }
+  return output.flatMap((item, at) => {
+    if (typeof item === 'string') return unidentified.has(at) && consumedHashes.has(item) ? [] : [item]
+    const group = root(item)
+    return !group.bad && (!group.mixed || group.userHash || group.consumedHash) && (group.userHash ? group.userFirst : group.first) === at ? [group.userHash ?? group.consumedHash ?? group.hash] : []
+  })
+}
 
 const conversationFromRows = (rows) => {
   const messages = rows.filter((row) => ['user', 'assistant'].includes(row.event_type))
@@ -1354,14 +1579,29 @@ const multisetConversation = (source, target) => {
   return true
 }
 
-const conversationLcs = (source, target) => {
-  let prior = new Uint16Array(target.length + 1)
-  for (const event of source) {
-    const next = new Uint16Array(target.length + 1)
-    for (let at = 1; at <= target.length; at++) next[at] = event === target[at - 1] ? prior[at - 1] + 1 : Math.max(prior[at], next[at - 1])
-    prior = next
+const nearOrderedConversation = (source, target, tolerance) => {
+  const positions = new Map()
+  for (let at = 0; at < target.length; at++) {
+    if (!positions.has(target[at])) positions.set(target[at], [])
+    positions.get(target[at]).push(at)
   }
-  return prior[target.length]
+  const frontier = Array(tolerance + 1).fill(Infinity)
+  frontier[0] = 0
+  for (const event of source) {
+    const matches = positions.get(event) ?? []
+    for (let skipped = tolerance; skipped >= 0; skipped--) {
+      const start = frontier[skipped]
+      let low = 0, high = matches.length
+      while (low < high) {
+        const mid = Math.floor((low + high) / 2)
+        if (matches[mid] < start) low = mid + 1
+        else high = mid
+      }
+      frontier[skipped] = Math.min(low < matches.length ? matches[low] + 1 : Infinity, skipped ? frontier[skipped - 1] : Infinity)
+    }
+    if (frontier.every(value => value === Infinity)) return false
+  }
+  return frontier.some(value => value !== Infinity)
 }
 
 const conversationAnchored = (source, target, needed) => {
@@ -1373,12 +1613,12 @@ const conversationAnchored = (source, target, needed) => {
   return false
 }
 
-const conversationMatch = (source, target) => {
+export const conversationMatch = (source, target) => {
   if (!Array.isArray(source) || !Array.isArray(target) || !source.length) return null
   if (orderedConversation(source, target)) return 'ordered'
   const tolerance = Math.min(8, Math.floor(source.length / 100))
   if (!tolerance || !multisetConversation(source, target)) return null
-  return source.length - conversationLcs(source, target) <= tolerance ? 'equivalent' : null
+  return nearOrderedConversation(source, target, tolerance) ? 'equivalent' : null
 }
 
 const artifactError = (text, code = 'CLOUD_ARTIFACT_UNCERTAIN') => Object.assign(new Error(`Supplemental cloud coverage is uncertain: ${text}`), { code })
@@ -1394,6 +1634,18 @@ const eventAgrees = (a, b) => a.uuid === b.uuid && a.type === b.type && a.role =
 const agentName = (value) => typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(value)
 const statIdentity = (detail) => [detail.dev, detail.ino, detail.size, detail.mtimeNs, detail.ctimeNs].join(':')
 
+async function readRegular(file, signature = null) {
+  const before = await lstat(file, { bigint: true })
+  if (!before.isFile() || signature && statIdentity(before) !== signature) throw new Error(`regular file changed before reading: ${file}`)
+  const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW)
+  try {
+    if (statIdentity(await handle.stat({ bigint: true })) !== statIdentity(before)) throw new Error(`regular file changed before reading: ${file}`)
+    const data = await handle.readFile()
+    if (statIdentity(await handle.stat({ bigint: true })) !== statIdentity(before) || statIdentity(await lstat(file, { bigint: true })) !== statIdentity(before)) throw new Error(`regular file changed while reading: ${file}`)
+    return data
+  } finally { await handle.close() }
+}
+
 async function artifactStat(file) {
   const detail = await lstat(file, { bigint: true })
   if (!detail.isFile() || await realpath(file) !== file) throw artifactError('artifact is not a regular file within its session root')
@@ -1403,6 +1655,7 @@ async function artifactStat(file) {
 async function artifactInputs(row) {
   if (!UUID.test(row.id) || path.basename(row.transcript) !== `${row.id}.jsonl` || desktopRecordOf(row).cliSessionId !== row.id) throw artifactError('the linked parent identity is not established')
   const project = await realpath(path.dirname(row.transcript)), transcript = path.join(project, `${row.id}.jsonl`)
+  if (row.sidecar?.canonicalRoot && path.join(project, row.id) !== row.sidecar.canonicalRoot) throw artifactError('session root mapping changed')
   const { signature } = await artifactStat(transcript), root = path.join(project, row.id), directory = path.join(root, 'subagents')
   const fingerprints = [[transcript, signature]], files = []
   for (const dir of [root, directory]) {
@@ -1438,7 +1691,7 @@ async function artifactIndex(file, kind, budget) {
         if (bytesRead !== length) throw artifactError('artifact changed while reading')
         return buffer
       }
-      const result = { main: [], events: [], queued: [], removed: [] }
+      const result = { main: [], events: [], queued: [], operations: [] }
       if (kind === 'header') {
         const data = await read(Math.min(Number(detail.size), 4096), 0)
         const first = data.subarray(0, data.indexOf(10) < 0 ? data.length : data.indexOf(10)).toString('utf8')
@@ -1460,9 +1713,12 @@ async function artifactIndex(file, kind, budget) {
           } else if (row.type === 'attachment' && row.attachment?.type === 'queued_command') {
             const item = row.attachment, prompt = item.prompt
             result.queued.push({ uuid: item.source_uuid, delivery: item.delivery_id, type: 'user', role: 'user', sessionId: row.sessionId, isSidechain: row.isSidechain,
-              hash: typeof prompt === 'string' || Array.isArray(prompt) ? messageHash('user', { role: 'user', content: prompt }) : null })
-          } else if (row.type === 'queue-operation' && row.operation === 'remove' && row.reason === 'absorbed_mid_turn') {
-            result.removed.push({ uuid: row.commandUuid, delivery: row.deliveryId, sessionId: row.sessionId })
+              ...(typeof prompt === 'string' || Array.isArray(prompt) ? queuedContent(prompt) : { hash: null }) })
+          } else if (row.type === 'queue-operation') {
+            const consumed = row.operation === 'remove' && row.reason === 'absorbed_mid_turn'
+            result.operations.push({ uuid: row.commandUuid, delivery: row.deliveryId, sessionId: row.sessionId, consumed,
+              cancelled: row.operation === 'remove' && !consumed || ['cancel', 'dequeue'].includes(row.operation), hasContent: Object.hasOwn(row, 'content'),
+              ...(typeof row.content === 'string' || Array.isArray(row.content) ? queuedContent(row.content) : { hash: null }) })
           } else if (['user', 'assistant'].includes(row.type)) throw artifactError('artifact message is unreadable')
         }
         for (let position = 0; position < Number(detail.size);) {
@@ -1499,6 +1755,7 @@ async function supplementalCoverage(events, row, budget, inputs = null) {
   inputs ??= await artifactInputs(row)
   const local = await artifactIndex(inputs.transcript, 'main', budget)
   const main = Map.groupBy(local.main, event => event.uuid)
+  const commands = Map.groupBy(local.operations, item => item.uuid), deliveries = Map.groupBy(local.operations, item => item.delivery)
   const queues = new Map()
   for (const item of local.queued) {
     const prior = queues.get(item.uuid)
@@ -1515,7 +1772,12 @@ async function supplementalCoverage(events, row, budget, inputs = null) {
       counts.main++
     } else if (queues.has(event.uuid)) {
       const item = queues.get(event.uuid)
-      if (!eventAgrees(item, event) || event.isSidechain === true || event.agentId !== undefined || consumed.has(event.uuid) || !local.removed.some(remove => remove.uuid === item.uuid && remove.delivery === item.delivery && remove.sessionId === row.id)) throw artifactError('queued prompt delivery is not proven')
+      const copies = [...new Set([...(commands.get(item.uuid) ?? []), ...(deliveries.get(item.delivery) ?? [])])]
+      const delivered = copies.filter(copy => copy.consumed && copy.hasContent)
+      if (copies.some(copy => copy.cancelled || copy.sessionId !== row.id || copy.uuid !== undefined && copy.uuid !== item.uuid || copy.delivery !== undefined && copy.delivery !== item.delivery || copy.hasContent && (!copy.hash || !queuedContentAgrees(copy, item))) ||
+        new Set(delivered.map(copy => copy.hash)).size > 1 || new Set([item, ...copies].map(copy => copy.richHash).filter(Boolean)).size > 1) throw artifactError('queued prompt operation copies disagree')
+      const witness = { ...item, hash: delivered[0]?.hash ?? item.hash }
+      if (!eventAgrees(witness, event) || event.isSidechain === true || event.agentId !== undefined || consumed.has(event.uuid) || !copies.some(copy => copy.consumed && copy.uuid === item.uuid && copy.delivery === item.delivery && copy.sessionId === row.id)) throw artifactError('queued prompt delivery is not proven')
       consumed.add(event.uuid)
       queuedIds.push(event.uuid)
       counts.queued++
@@ -1561,6 +1823,7 @@ async function supplementalCoverage(events, row, budget, inputs = null) {
     const current = await lstat(file, { bigint: true }).catch(error => { if (error.code === 'ENOENT') return null; throw error })
     if ((current ? statIdentity(current) : null) !== signature || current && await realpath(file) !== file) throw artifactError('session artifacts changed during coverage analysis')
   }
+  if (await mappedPath(row.transcript) !== inputs.transcript) throw artifactError('session root mapping changed during coverage analysis')
   if (counts.subagent !== pending.length) return null
   return { matchMode: 'artifacts', artifactCounts: counts, artifactSignature: sha(stable(events)) }
 }
@@ -1576,7 +1839,7 @@ async function priorHistory(cache, key) {
       if (sha(stable(current)) === item.signature) {
         cache.stats.historyHits++
         const events = new Map(encoded.events)
-        return { ...encoded, events, roots: new Set(events.keys()) }
+        return { ...encoded, bridgeOwners: uniqueBridgeOwners(encoded.bridgeOwners), events, roots: new Set(events.keys()) }
       }
     } catch {}
   }
@@ -1612,8 +1875,8 @@ async function history(id, transcript, ctx, cwd = '') {
   const comparable = data.invalid === 0 && conflicts === 0 && roots.size > 0
   const bridges = data.entries.filter((entry) => entry.type === 'bridge-session')
   const bridgeIds = [...new Set(bridges.map((entry) => entry.bridgeSessionId ?? entry.bridge_session_id).filter((value) => typeof value === 'string'))]
-  const bridgeOwners = bridges.map(entry => ({ id: remoteId(entry.bridgeSessionId ?? entry.bridge_session_id), account: entry.ownerAccountUuid ?? null, org: entry.ownerOrganizationUuid ?? null }))
-  const result = { roots, events, conversation: conversation(normalized.entries), forks: ctx.scans.get(transcript)?.forked.size ?? 0, state, bridge: bridges.length > 0, bridgeIds, bridgeOwners, invalid: data.invalid, conflicts, comparable, snapshot: semantic(data.entries, id, data.invalid), contentSha: data.sha }
+  const bridgeOwners = uniqueBridgeOwners(bridges.map(entry => ({ id: remoteId(entry.bridgeSessionId ?? entry.bridge_session_id), sessionId: entry.sessionId ?? null, account: entry.ownerAccountUuid ?? null, org: entry.ownerOrganizationUuid ?? null })))
+  const result = { roots, events, conversation: conversation(normalized.entries, id), ...scanLineage(ctx, transcript), state, bridge: bridges.length > 0, bridgeIds, bridgeOwners, invalid: data.invalid, conflicts, comparable, snapshot: semantic(data.entries, id, data.invalid), contentSha: data.sha }
   if (ctx.cache) {
     const encoded = { ...result, roots: undefined, events: [...events] }
     cacheStore(ctx.cache, 'histories', cacheKey, sha(stable(dependencyRows)), { dependencies: dependencyRows, result: encoded })
@@ -1625,7 +1888,7 @@ const sameEvents = (a, b) => {
   for (const [id, event] of a.events) if (!eventIncluded(event, b.events.get(id))) return false
   return true
 }
-const historyIncluded = (a, b) => a.comparable && b.comparable && a.roots.isSubsetOf(b.roots) && a.state === b.state && sameEvents(a, b)
+const historyIncluded = (a, b) => !a.sole && !b.sole && a.comparable && b.comparable && a.roots.isSubsetOf(b.roots) && a.state === b.state && sameEvents(a, b)
 const carries = (a, b) => Boolean(a.sidecar && b.sidecar && a.sidecar.set.isSubsetOf(b.sidecar.set))
 const desktopRecordOf = (row) => row.session?.record ?? row.record ?? {}
 const canShareRecord = (a, b, requiredParents) => {
@@ -1680,12 +1943,15 @@ async function cloudInventory(cloud, from, targets, move, cache, report, cutoff 
     return {
       checked: true,
       matches: [],
-      blocked: [{ id: null, title: 'Remote Control', account, error: `cloud check failed: ${error.message}` }],
+      blocked: [{ id: null, title: 'Remote Control', account, error: `cloud check failed: ${error.message}`, code: memoryErrorCode(error) }],
       later: [],
       client: cloud,
       account: cloud.account,
       org: cloud.org,
-      source: account
+      source: account,
+      serial: Boolean(options.serial),
+      isolatedId: options.budgetRetry ? null : undefined,
+      memory: selectedMemory({ ...options, cloud })
     }
   }
   const blocked = []
@@ -1697,7 +1963,9 @@ async function cloudInventory(cloud, from, targets, move, cache, report, cutoff 
     const value = cache.data.remote[id]?.value?.artifactDeferred
     return Number.isSafeInteger(value) && value > 0 ? value : Infinity
   }
-  const sessions = listed.filter((session) =>
+  const priority = new Map((options.budgetRetry ?? []).map((id, index) => [id, index]))
+  const retryOrder = id => priority.get(remoteId(id)) ?? Infinity
+  const eligibleSessions = listed.filter((session) =>
     !excludedIds.has(remoteId(session?.id)) &&
     (!sessionIds || sessionIds.has(remoteId(session?.id))) &&
     session?.environment_kind === 'bridge' &&
@@ -1713,7 +1981,9 @@ async function cloudInventory(cloud, from, targets, move, cache, report, cutoff 
     if (createdAt >= 0) return true
     blocked.push({ id: session.id ?? null, title: session.title ?? 'Remote Control', account, error: 'Remote Control creation time is missing, check refused to widen the original move' })
     return false
-  }).sort((a, b) => deferredOrder(a.id) - deferredOrder(b.id))
+  }).sort((a, b) => retryOrder(a.id) - retryOrder(b.id) || deferredOrder(a.id) - deferredOrder(b.id))
+  const sessions = options.budgetRetry ? eligibleSessions.slice(0, 1) : eligibleSessions
+  if (options.budgetRetry) for (const session of eligibleSessions.slice(1)) waiting.push({ id: session.id, title: session.title || 'Untitled session', localId: null, code: 'CLOUD_MEMORY_DEFERRED' })
   const matches = []
   const artifacts = artifactBudget(options.artifactLimit)
   let completed = 0
@@ -1727,7 +1997,7 @@ async function cloudInventory(cloud, from, targets, move, cache, report, cutoff 
     artifactTurn = preceding.then(() => done)
     try {
       const sessionId = wireRemoteId(session.id)
-      const named = candidates.filter((candidate) => candidate.title === session.title || candidate.title === rescueTitle(session.title))
+      const named = candidates.filter((candidate) => candidate.title === session.title)
       const linked = candidates.filter((candidate) => candidate.remoteIds.has(sessionId))
       const detail = await cloud.session(session.id)
       if (REMOTE_OPEN.has(detail?.status) && remoteOpen(detail)) {
@@ -1740,9 +2010,8 @@ async function cloudInventory(cloud, from, targets, move, cache, report, cutoff 
       const signature = sha(stable({ id: session.id, updatedAt: session.updated_at, lastEventAt: detail.last_event_at, status: detail.status }))
       let remote = cacheLookup(cache, 'remote', session.id, signature)
       let remoteConversation = remote?.conversation
-      let rows = null
       const refresh = async () => {
-        rows = (await stableRemoteRows(cloud, session.id)).rows
+        const { rows } = await stableRemoteRows(cloud, session.id)
         const current = conversationFromRows(rows)
         if (remoteConversation && sha(stable(current)) !== sha(stable(remoteConversation))) throw new Error('Remote Control history changed since cached analysis')
         remoteConversation = current
@@ -1753,7 +2022,7 @@ async function cloudInventory(cloud, from, targets, move, cache, report, cutoff 
       const findCovered = (items) => items.flatMap((candidate) => {
         const matchMode = conversationMatch(remoteConversation, candidate.conversation)
         if (matchMode) return [{ ...candidate, matchMode }]
-        const retained = candidate.row.retainedHistories?.find(history => history.bridgeIds.includes(sessionId) && conversationMatch(remoteConversation, history.conversation))
+        const retained = candidate.row.retainedHistories?.find(history => history.bindings.some(owner => owner.id === sessionId && sameAccount(owner, account)) && conversationMatch(remoteConversation, history.conversation))
         return retained ? [{ ...candidate, matchMode: conversationMatch(remoteConversation, retained.conversation), retained }] : []
       })
       const eligible = remoteConversation.length >= 4 ? candidates : [...new Set([...named, ...linked])]
@@ -1766,7 +2035,6 @@ async function cloudInventory(cloud, from, targets, move, cache, report, cutoff 
       const base = anchors.length === 1 ? anchors[0] : null
       const record = base && desktopRecordOf(base.row)
       const anchored = base && (linked.length || conversationAnchored(remoteConversation, base.conversation, 8))
-      if (anchored && base.row.worker) return { waiting: { id: session.id, title: session.title || 'Untitled session', code: 'CLOUD_RESCUE_WORKER', localId: base.id, recordId: record.sessionId } }
       const artifactLinked = base && linked.length && (base.row.artifactBridgeIds ?? remoteIdsOf({ ...base.row, members: [] })).includes(sessionId)
       if (artifactLinked || anchored && (base.row.taskOwned || record.scheduledTaskId || record.notifySessionId)) {
         const selected = base
@@ -1795,40 +2063,35 @@ async function cloudInventory(cloud, from, targets, move, cache, report, cutoff 
           return { blocked: { id: session.id, title: session.title, account, code: typed ? error.code : 'CLOUD_ARTIFACT_UNCERTAIN', error: typed ? error.message : 'Supplemental cloud coverage is uncertain: local artifacts could not be verified' } }
         } finally { if (checked) cacheStore(cache, 'remote', session.id, signature, remote); release() }
       }
-      if (remoteConversation.length < 4 && findCovered(candidates.filter((candidate) => !eligible.includes(candidate))).length) return { blocked: { id: session.id, title: session.title, account, error: 'remote history is too short to match a renamed local target' } }
-      if (anchors.length !== 1) return { blocked: { id: session.id, title: session.title, account, error: anchors.length ? 'multiple divergent local targets' : 'no linked or same-title local target' } }
-      if (!anchored) return { blocked: { id: session.id, title: session.title, account, error: 'same-title local target does not share a branch segment' } }
-      if (!rows) {
-        await refresh()
-      }
-      rescuePayloads(rows)
-      return { match: { session, target: { kind: 'rescue', base, id: null, title: rescueTitle(session.title), matchMode: 'rescue' }, conversationSha: sha(stable(remoteConversation)), account } }
+      return { blocked: { id: session.id, title: session.title, account, code: 'CLOUD_UNPROVEN', error: `not proven to be on this Mac, kept in ${account.label}` } }
     } catch (error) {
-      return { blocked: { id: session.id, title: session.title, account, code: error.code, error: `Remote Control history unreadable: ${error.message}` } }
+      return { blocked: { id: session.id, title: session.title, account, code: memoryErrorCode(error), error: `Remote Control history unreadable: ${error.message}` } }
     } finally {
       release()
       progress(report, 'cloud scan', ++completed, sessions.length)
     }
   }
-  for (let at = 0; at < sessions.length; at += 8) {
-    const batch = await Promise.all(sessions.slice(at, at + 8).map(analyze))
+  for (let at = 0; at < sessions.length;) {
+    const batch = await Promise.all(sessions.slice(at, at + (options.serial ? 1 : selectedMemory({ ...options, cloud }).parallel())).map(analyze))
+    at += batch.length
     for (const result of batch) {
       if (result.match) matches.push(result.match)
       else if (result.waiting) waiting.push(result.waiting)
       else blocked.push(result.blocked)
     }
   }
-  return { checked: true, matches, blocked, waiting, later, client: cloud, account: cloud.account, org: cloud.org, source: account, artifacts }
+  return { checked: true, matches, blocked, waiting, later, client: cloud, account: cloud.account, org: cloud.org, source: account, artifacts, serial: Boolean(options.serial),
+    isolatedId: options.budgetRetry ? remoteId(sessions[0]?.id) : undefined, memory: selectedMemory({ ...options, cloud }) }
 }
 
 const rehomeReason = (source, to, targetIds, targetNames) => {
   if (source.taskFamily?.error || source.account.taskError || to.taskError) return source.taskFamily?.error ?? source.account.taskError ?? to.taskError
   if (new Set(source.members?.map((member) => member.transcript)).size > 1) return 'multiple compatible source versions require merging'
   if (sameAccount(source.account, to)) return 'source and destination are the same'
-  if (source.invalid) return `${source.invalid} unparseable lines`
-  if (source.conflicts) return `${source.conflicts} conflicting duplicate uuids`
-  if (!source.comparable) return 'history cannot be compared safely'
-  if (!source.taskFamily && source.record.scheduledTaskId) return 'scheduled task owns the Desktop record'
+  if (!source.sole && source.invalid) return `${source.invalid} unparseable lines`
+  if (!source.sole && source.conflicts) return `${source.conflicts} conflicting duplicate uuids`
+  if (!source.sole && !source.comparable) return 'history cannot be compared safely'
+  if (!source.taskFamily && !source.coldRun && source.record.scheduledTaskId) return 'scheduled task owns the Desktop record'
   if (!source.taskFamily && source.record.notifySessionId) return 'notification route owns the Desktop record'
   if (!source.taskFamily && source.taskOwned) return 'scheduled task registry owns the Desktop record'
   if (targetIds.has(source.id)) return 'target session id collision'
@@ -1890,8 +2153,35 @@ function localPlan(pending, to) {
   return { move, blocked }
 }
 
+async function retainedHistories(target, ctx, options, owners, enabled) {
+  target.artifactBridgeIds = [...new Set([...remoteIdsOf(target), ...(options.cloudBridgeIds?.get(target.id) ?? []).map(remoteId).filter(Boolean)])]
+  if (!enabled) return
+  const priorIds = [...new Set(priorSessions(desktopRecordOf(target)).filter(id => typeof id === 'string' && UUID.test(id) && id !== target.id))]
+  const remembered = [target.id, ...priorIds].flatMap(id => options.cloudBridgeIds?.get(id) ?? [])
+  if (remembered.length) target.bridgeIds = [...new Set([...(target.bridgeIds ?? []), ...remembered.map(remoteId).filter(Boolean)])]
+  for (const id of priorIds) {
+    const transcript = path.join(path.dirname(target.transcript), `${id}.jsonl`)
+    if (!ctx.index.get(id)?.includes(transcript)) continue
+    try {
+      const canonicalTranscript = await mappedPath(transcript)
+      const before = await artifactStat(canonicalTranscript)
+      const detail = await history(id, transcript, ctx, desktopRecordOf(target).cwd)
+      if (!detail.comparable || (await artifactStat(canonicalTranscript)).signature !== before.signature || sha(await readRegular(canonicalTranscript, before.signature)) !== detail.contentSha || await mappedPath(transcript) !== canonicalTranscript) continue
+      const native = [...Map.groupBy(detail.bridgeOwners, owner => owner.id).values()].flatMap(copies => {
+        const owner = copies[0]
+        return copies.length === 1 && owner.id && owner.sessionId === id && owners.some(source => sameAccount(owner, source)) ? [owner] : []
+      })
+      const bindings = [...native, ...(options.cloudBridgeIds?.get(id) ?? []).map(remoteId).filter(Boolean).map(id => ({ id, account: options.cloud?.account, org: options.cloud?.org }))]
+      const bridgeIds = [...new Set(bindings.map(owner => owner.id))]
+      if (!bridgeIds.length) continue
+      target.bridgeIds = [...new Set([...(target.bridgeIds ?? []), ...bridgeIds])]
+      ;(target.retainedHistories ??= []).push({ transcript, canonicalTranscript, fingerprint: before.signature, contentSha: detail.contentSha, conversation: detail.conversation, bindings })
+    } catch {}
+  }
+}
+
 export async function inventory(from, to, paths, report = () => {}, options = {}) {
-  const check = options.check ?? (() => {})
+  const check = () => { options.check?.(); selectedMemory(options).check() }
   check()
   const requestedAt = options.requestedAt ?? new Date().toISOString()
   const cloudRequested = options.cloudRequested === true || Boolean(options.cloud)
@@ -1901,6 +2191,7 @@ export async function inventory(from, to, paths, report = () => {}, options = {}
   const cache = await openAnalysisCache(paths, options.writeCache === true)
   const ctx = { index: await index(paths.pool), scans: new Map(), workers: workers(options.processes), cache }
   check()
+  const soleRecord = s => s.shared === false && !s.record.forkedFromSessionId && !priorSessions(s.record).some(id => id !== s.id && ctx.index.has(id))
   const analyzed = new Map()
   const missing = []
   const unreadable = []
@@ -1920,14 +2211,16 @@ export async function inventory(from, to, paths, report = () => {}, options = {}
         try {
           let detail = analyzed.get(transcript)
           if (!detail) {
-            const historyDetail = await history(s.id, transcript, ctx, s.cwd)
-            detail = { ...historyDetail, transcriptFingerprint: await fingerprint(transcript, cache), sidecar: await sidecars(transcript, s.id, cache) }
+            const historyDetail = await history(s.id, transcript, ctx, s.cwd).catch(error => { if (!soleRecord(s)) throw error })
+            detail = { ...historyDetail ?? { roots: new Set(), events: new Map(), conversation: [], ...scanLineage(ctx, transcript) }, transcriptFingerprint: await fingerprint(transcript, cache), sidecar: await sidecars(transcript, s.id, cache) }
             analyzed.set(transcript, detail)
           }
-          if (!detail.roots.size && !detail.invalid) { missing.push(s); continue }
+          if (detail.contentSha && !detail.roots.size && !detail.invalid) { missing.push(s); continue }
           const source = { ...s, account, transcript, ...detail, taskOwned: account.taskSessions.has(s.record.sessionId), worker: ownsWorker(ctx.workers, s.id, s.record.sessionId), recordSha: sha(await readFile(s.file)), recordSemantic: recordSemantic(s.record) }
-          if (validDesktopRecord(source)) found.push(source)
-          else rejected.push({ ...s, account, error: 'Desktop record identity is invalid' })
+          if (validDesktopRecord(source)) {
+            await retainedHistories(source, ctx, options, [account], cloudRequested)
+            found.push(source)
+          } else rejected.push({ ...s, account, error: 'Desktop record identity is invalid' })
         } catch (error) {
           rejected.push({ ...s, account, error: error.message })
         }
@@ -1943,6 +2236,31 @@ export async function inventory(from, to, paths, report = () => {}, options = {}
     const busy = await schedulerBusy(paths, [family.from, family.to], ctx.workers.rows)
     for (const row of found.filter(row => row.taskFamily === family)) row.schedulerBusy = busy
   }
+  const targets = []
+  for (const s of to.sessions) {
+    check()
+    try {
+      if (!s.id) continue
+      const transcript = locate(ctx.index, s.id, s.cwd)
+      try {
+        const detail = transcript ? await history(s.id, transcript, ctx, s.cwd) : null
+        if (detail?.roots.size) {
+          const target = { record: s.record.sessionId, id: s.id, ...detail, session: s, account: to, taskOwned: to.taskSessions.has(s.record.sessionId), worker: ownsWorker(ctx.workers, s.id, s.record.sessionId), transcript, transcriptFingerprint: await fingerprint(transcript, cache), sidecar: await sidecars(transcript, s.id, cache), recordSha: sha(await readFile(s.file)), recordSemantic: recordSemantic(s.record) }
+          if (validDesktopRecord(target)) {
+            await retainedHistories(target, ctx, options, options.cloud ? [options.cloud] : from, cloudRequested)
+            targets.push(target)
+          } else rejected.push({ id: s.id, title: s.title, account: to, target: true, error: 'Desktop record identity is invalid' })
+        }
+      } catch (error) {
+        rejected.push({ id: s.id, title: s.title, account: to, target: true, error: error.message })
+      }
+    } finally {
+      progress(report, 'scan', ++completed, workTotal)
+      check()
+    }
+  }
+  const forked = new Set([...found, ...targets].flatMap(row => row.lineage ?? []))
+  for (const source of found) source.sole = soleRecord(source) && !source.lineage?.length && !forked.has(source.id)
   const requiredParents = new Set(found.map(row => row.record.forkedFromSessionId).filter(Boolean))
   const ranked = found.toSorted((a, b) => b.roots.size - a.roots.size || b.activeAt - a.activeAt || a.forks - b.forks || a.createdAt - b.createdAt)
   const reps = []
@@ -1958,42 +2276,6 @@ export async function inventory(from, to, paths, report = () => {}, options = {}
       reps[at] = { ...fullest, members }
     } else {
       reps.push({ ...source, members: [source] })
-    }
-  }
-  const targets = []
-  for (const s of to.sessions) {
-    check()
-    try {
-      if (!s.id) continue
-      const transcript = locate(ctx.index, s.id, s.cwd)
-      try {
-        const detail = transcript ? await history(s.id, transcript, ctx, s.cwd) : null
-        if (detail?.roots.size) {
-          const target = { record: s.record.sessionId, id: s.id, ...detail, session: s, account: to, taskOwned: to.taskSessions.has(s.record.sessionId), worker: ownsWorker(ctx.workers, s.id, s.record.sessionId), transcript, transcriptFingerprint: await fingerprint(transcript, cache), sidecar: await sidecars(transcript, s.id, cache), recordSha: sha(await readFile(s.file)), recordSemantic: recordSemantic(s.record) }
-          if (validDesktopRecord(target)) targets.push(target)
-          else rejected.push({ id: s.id, title: s.title, account: to, target: true, error: 'Desktop record identity is invalid' })
-        }
-      } catch (error) {
-        rejected.push({ id: s.id, title: s.title, account: to, target: true, error: error.message })
-      }
-    } finally {
-      progress(report, 'scan', ++completed, workTotal)
-      check()
-    }
-  }
-  for (const target of targets) {
-    target.artifactBridgeIds = [...new Set([...remoteIdsOf(target), ...(options.cloudBridgeIds?.get(target.id) ?? []).map(remoteId).filter(Boolean)])]
-    const prior = target.session.record.priorCliSessionIds
-    const priorIds = Array.isArray(prior) ? prior.filter(id => UUID.test(id) && options.cloudBridgeIds?.has(id)) : []
-    const remembered = [target.id, ...priorIds].flatMap(id => options.cloudBridgeIds?.get(id) ?? [])
-    if (remembered.length) target.bridgeIds = [...new Set([...(target.bridgeIds ?? []), ...remembered.map(remoteId).filter(Boolean)])]
-    for (const id of priorIds) {
-      const transcript = locate(ctx.index, id, target.session.cwd)
-      if (!transcript) continue
-      try {
-        const detail = await history(id, transcript, ctx, target.session.cwd)
-        if (detail.comparable) (target.retainedHistories ??= []).push({ transcript, fingerprint: await fingerprint(transcript, cache), contentSha: detail.contentSha, conversation: detail.conversation, bridgeIds: options.cloudBridgeIds.get(id).map(remoteId).filter(Boolean) })
-      } catch {}
     }
   }
   const covering = (s) => targets.find((target) => target.record && s.members.every((member) => included(member, target) && (!requiredParents.has(member.record.sessionId) || target.record === member.record.sessionId))) ?? null
@@ -2025,9 +2307,17 @@ export async function inventory(from, to, paths, report = () => {}, options = {}
     const sessionIds = linkedCloudIds(links, account)
     return sessionIds.length ? [{ ...accountRef(account), sessionIds }] : []
   })
-  check()
-  await saveAnalysisCache(cache)
-  check()
+  try {
+    check()
+    await saveAnalysisCache(cache)
+    check()
+  } catch (error) {
+    if (error.code === 'CLOUD_MEMORY_BUDGET' && cloudPlan.isolatedId && (cloudPlan.matches.some(match => remoteId(match.session.id) === cloudPlan.isolatedId) ||
+      cloudPlan.blocked.some(row => row.code === 'CLOUD_MEMORY_BUDGET' && remoteId(row.id) === cloudPlan.isolatedId))) {
+      error.budgetWork = { id: cloudPlan.isolatedId, waiting: cloudPlan.waiting }
+    }
+    throw error
+  }
   return {
     total,
     missing,
@@ -2054,24 +2344,243 @@ export async function inventory(from, to, paths, report = () => {}, options = {}
   }
 }
 
+const bridgeClear = sessionId => ({ type: 'bridge-session', sessionId, bridgeSessionId: '', lastSequenceNum: 0 })
+const bridgeError = text => Object.assign(new Error(`Local bridge metadata: ${text}`), { code: 'BRIDGE_RECOVERY' })
+const bridgeEntry = (entry, sessionId) => Boolean(entry && typeof entry === 'object' && !Array.isArray(entry) &&
+  entry.type === 'bridge-session' && entry.sessionId === sessionId && typeof (entry.bridgeSessionId ?? entry.bridge_session_id) === 'string')
+
+function bridgePlans(row, aliases = []) {
+  if (row.bridgeAppend == null && row.bridgeUndo == null) return []
+  const id = row.targetId ?? row.id, plans = [row.bridgeAppend, ...(row.bridgeUndo == null ? [] : [row.bridgeUndo])]
+  for (const [index, plan] of plans.entries()) {
+    const invalid = () => { throw bridgeError('invalid bridge recovery receipt') }
+    if (!UUID.test(id ?? '') || !plan || typeof plan !== 'object' || Array.isArray(plan) || plan.sessionId !== id ||
+        !bridgeEntry(plan.original, id) || !(plan.original.bridgeSessionId ?? plan.original.bridge_session_id)) invalid()
+    const recordId = row.targetRecordId ?? row.recordSnapshot?.sessionId ?? row.recordId ?? (row.made?.[0] ? path.basename(row.made[0], '.json') : null)
+    if (!Array.isArray(plan.recordIds) || !plan.recordIds.length || plan.recordIds.some(id => typeof id !== 'string' || !LOCAL_RECORD.test(id)) ||
+        new Set(plan.recordIds).size !== plan.recordIds.length || [recordId, ...aliases].some(id => id && !plan.recordIds.includes(id))) invalid()
+    if (['transcript', 'canonical'].some(key => typeof plan[key] !== 'string' || !path.isAbsolute(plan[key]) || path.basename(plan[key]) !== `${id}.jsonl`) ||
+        ['dev', 'ino'].some(key => typeof plan[key] !== 'string' || !/^\d+$/.test(plan[key])) ||
+        !Number.isSafeInteger(plan.length) || plan.length < 0 ||
+        ['sha', 'afterSha'].some(key => typeof plan[key] !== 'string' || !/^[a-f0-9]{64}$/.test(plan[key]))) invalid()
+    const signature = typeof plan.fingerprint === 'string' ? plan.fingerprint.split(':') : []
+    if (signature.length !== 5 || signature.slice(0, 3).join(':') !== `${plan.dev}:${plan.ino}:${plan.length}` || signature.slice(3).some(value => !/^-?\d+$/.test(value))) invalid()
+    const bytes = jsonText(index ? plans[0].original : bridgeClear(id), 0)
+    if (plan.bytes !== bytes && plan.bytes !== `\n${bytes}` || !Number.isSafeInteger(plan.length + Buffer.byteLength(plan.bytes))) invalid()
+    if ((row.targetTranscript ?? row.transcript ?? plan.transcript) !== plan.transcript || index &&
+        (['transcript', 'canonical', 'dev', 'ino'].some(key => plan[key] !== plans[0][key]) || stable(plan.recordIds) !== stable(plans[0].recordIds) ||
+         stable(plan.original) !== stable(plans[0].original) || plan.length < plans[0].length + Buffer.byteLength(plans[0].bytes))) invalid()
+    if (plan.continuation != null) {
+      const continuation = plan.continuation, offset = continuation.length - plan.length
+      if (!Number.isSafeInteger(offset) || offset < 0 || offset >= Buffer.byteLength(plan.bytes) ||
+          typeof continuation.sha !== 'string' || !/^[a-f0-9]{64}$/.test(continuation.sha) ||
+          continuation.bytes !== Buffer.from(plan.bytes).subarray(offset).toString('base64') ||
+          typeof continuation.fingerprint !== 'string' || !new RegExp(`^${plan.dev}:${plan.ino}:${continuation.length}:-?\\d+:-?\\d+$`).test(continuation.fingerprint)) invalid()
+    }
+  }
+  return plans
+}
+
+async function bridgeFile(plan, writable, work) {
+  if (await mappedPath(plan.transcript) !== plan.canonical || await realpath(plan.canonical) !== plan.canonical) throw bridgeError('transcript path changed')
+  const before = await lstat(plan.canonical, { bigint: true })
+  if (!before.isFile() || plan.dev !== String(before.dev) || plan.ino !== String(before.ino)) throw bridgeError('transcript identity changed')
+  const handle = await open(plan.canonical, (writable ? constants.O_RDWR | constants.O_APPEND : constants.O_RDONLY) | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  try {
+    await bridgeStable(plan, handle, statIdentity(before))
+    return await work(handle)
+  } finally { await handle.close() }
+}
+
+async function bridgeStable(plan, handle, signature, inspect = null) {
+  if (inspect) {
+    const live = workers(inspect())
+    if ((plan.recordIds ?? [null]).some(recordId => ownsWorker(live, plan.sessionId, recordId))) throw bridgeError('running worker')
+  }
+  const current = await handle.stat({ bigint: true })
+  const named = await lstat(plan.canonical, { bigint: true })
+  if (!current.isFile() || !named.isFile() || statIdentity(current) !== signature || statIdentity(named) !== signature ||
+      String(current.dev) !== plan.dev || String(current.ino) !== plan.ino ||
+      await mappedPath(plan.transcript) !== plan.canonical || await realpath(plan.canonical) !== plan.canonical) throw bridgeError('transcript changed')
+}
+
+async function bridgeRead(plan, handle, parse = true) {
+  const detail = await handle.stat({ bigint: true }), size = Number(detail.size), signature = statIdentity(detail)
+  if (!Number.isSafeInteger(size)) throw bridgeError('transcript size is unsupported')
+  const memory = operationMemory()
+  const hash = createHash('sha256'), prefix = createHash('sha256'), tail = []
+  const buffer = Buffer.alloc(64 * 1024), limit = Buffer.byteLength(plan.bytes ?? '')
+  let parts = [], length = 0, last = null, prefixLast = null, invalid = false, newline = false
+  const consume = end => {
+    memory.check(length * 4)
+    const text = Buffer.concat(parts, length).toString('utf8').trim()
+    parts = []; length = 0
+    if (!text) return
+    try {
+      const entry = JSON.parse(text)
+      if (entry?.type === 'bridge-session' && entry.sessionId === plan.sessionId) {
+        last = entry
+        if (end <= plan.length) prefixLast = entry
+      }
+    } catch { invalid = true }
+  }
+  for (let at = 0; at < size;) {
+    const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, size - at), at)
+    if (!bytesRead) throw bridgeError('transcript changed while reading')
+    productive()
+    memory.check(bytesRead)
+    const chunk = buffer.subarray(0, bytesRead)
+    hash.update(chunk)
+    if (at < plan.length) prefix.update(chunk.subarray(0, Math.min(bytesRead, plan.length - at)))
+    const startTail = Math.max(0, plan.length - at), endTail = Math.min(bytesRead, plan.length + limit - at)
+    if (endTail > startTail) tail.push(Buffer.from(chunk.subarray(startTail, endTail)))
+    if (parse) {
+      let start = 0
+      for (let end = chunk.indexOf(10); end >= 0; end = chunk.indexOf(10, start)) {
+        parts.push(Buffer.from(chunk.subarray(start, end))); length += end - start
+        consume(at + end)
+        start = end + 1
+      }
+      if (start < bytesRead) { parts.push(Buffer.from(chunk.subarray(start))); length += bytesRead - start }
+    }
+    newline = chunk.at(-1) === 10
+    at += bytesRead
+  }
+  if (length) consume(size)
+  await bridgeStable(plan, handle, signature)
+  return { length: size, fingerprint: signature, sha: hash.copy().digest('hex'), hash,
+    prefixHash: prefix.copy(), intendedSha: prefix.copy().update(plan.bytes ?? '').digest('hex'), prefixSha: prefix.digest('hex'), prefixLast, tail: Buffer.concat(tail), last, invalid, newline }
+}
+
+function bridgePlan(base, state, entry) {
+  if (!bridgeEntry(entry, base.sessionId)) throw bridgeError('invalid bridge metadata entry')
+  const bytes = `${state.length && !state.newline ? '\n' : ''}${JSON.stringify(entry)}\n`
+  return { ...without(base, ['continuation']), length: state.length, sha: state.sha, fingerprint: state.fingerprint, bytes,
+    afterSha: state.hash.copy().update(bytes).digest('hex') }
+}
+
+async function bridgeSource(s, to, guard) {
+  const canonical = await mappedPath(s.transcript), detail = await lstat(canonical, { bigint: true })
+  const records = [s, ...guard.sources, ...guard.targets].filter(row => row.id === s.id).map(desktopRecordOf)
+  const recordIds = [...new Set(records.map(record => record.sessionId))].sort()
+  const base = { transcript: s.transcript, canonical, sessionId: s.id, recordIds, dev: String(detail.dev), ino: String(detail.ino) }
+  return bridgeFile(base, false, async handle => {
+    const state = await bridgeRead(base, handle, s.bridge !== false && s.contentSha !== s.bridgeAppend?.afterSha)
+    if (state.fingerprint !== s.transcriptFingerprint || s.contentSha && state.sha !== s.contentSha) throw new Error('source changed since inventory')
+    const pointer = state.last?.bridgeSessionId ?? state.last?.bridge_session_id
+    const destinationOwned = state.last?.ownerAccountUuid === to.account && state.last?.ownerOrganizationUuid === to.org
+    const mirror = records.some(record => record.sshConfig || typeof record.sshRemoteTranscriptPath === 'string' && record.sshRemoteTranscriptPath !== '') ||
+      [s.transcript, canonical].some(file => path.basename(path.dirname(file)) === `ssh-${s.id}`)
+    const append = typeof pointer === 'string' && pointer && !state.invalid && !destinationOwned && !mirror
+      ? { ...bridgePlan(base, state, bridgeClear(s.id)), original: state.last } : null
+    if (append) bridgePlans({ id: s.id, recordId: s.record.sessionId, transcript: s.transcript, bridgeAppend: append })
+    return { fingerprint: state.fingerprint, append }
+  })
+}
+
+async function appendBridge(plan, inspect, recovering = false, save = null) {
+  let attempted = false
+  try {
+    return await bridgeFile(plan, true, async handle => {
+      const state = await bridgeRead(plan, handle, false), bytes = Buffer.from(plan.bytes), extra = state.length - plan.length
+      if (recovering) {
+        if (!bridgeWitness(plan, state)) throw bridgeError('append recovery witness changed')
+        if (extra >= bytes.length) return state
+        plan.continuation = { length: state.length, sha: state.sha, fingerprint: state.fingerprint, bytes: bytes.subarray(extra).toString('base64') }
+        await save()
+      }
+      if (!recovering && (state.length !== plan.length || state.sha !== plan.sha || state.fingerprint !== plan.fingerprint)) throw bridgeError('source changed before append')
+      await bridgeStable(plan, handle, state.fingerprint, inspect)
+      attempted = true
+      await handle.writeFile(recovering ? bytes.subarray(extra) : bytes)
+      await handle.sync()
+      const after = await bridgeRead(plan, handle, false)
+      if (after.length !== plan.length + Buffer.byteLength(plan.bytes) || after.sha !== plan.afterSha || after.prefixSha !== plan.sha || !after.tail.equals(Buffer.from(plan.bytes))) throw bridgeError('unexpected content after append')
+      await bridgeStable(plan, handle, after.fingerprint, inspect)
+      return after
+    })
+  } catch (error) { error.bridgeUntouched = !attempted; throw error }
+}
+
+function bridgeWitness(plan, state) {
+  const bytes = Buffer.from(plan.bytes), extra = state.length - plan.length
+  if (state.prefixSha === plan.sha && (state.intendedSha !== plan.afterSha || plan.continuation &&
+      state.prefixHash.copy().update(bytes.subarray(0, plan.continuation.length - plan.length)).digest('hex') !== plan.continuation.sha)) throw bridgeError('invalid bridge recovery receipt witness')
+  return extra >= 0 && state.prefixSha === plan.sha && state.tail.equals(bytes.subarray(0, extra))
+}
+
+async function bridgeRecovery(row, optional = false, aliases = []) {
+  const plans = bridgePlans(row, aliases), plan = plans[0]
+  if (!plan) return null
+  let state
+  try { state = await bridgeFile(plan, false, handle => bridgeRead(plan, handle)) }
+  catch (error) { if (optional && !row.bridgeUndo) return null; throw error }
+  if (state.prefixSha === plan.sha && stable(state.prefixLast) !== stable(plan.original)) throw bridgeError('invalid original bridge witness')
+  const witnessed = bridgeWitness(plan, state), extra = state.length - plan.length
+  if (!witnessed) {
+    if (optional && !row.bridgeUndo) return null
+    throw bridgeError('transcript restoration witness changed')
+  }
+  if (row.bridgeUndo) {
+    if (extra < Buffer.byteLength(plan.bytes)) throw bridgeError('transcript restoration witness changed')
+    const restored = await bridgeFile(row.bridgeUndo, false, handle => bridgeRead(row.bridgeUndo, handle, false))
+    if (!bridgeWitness(row.bridgeUndo, restored)) throw bridgeError('transcript restoration witness changed')
+    return { plan, state, restoring: true }
+  }
+  if (!extra) return null
+  if (extra >= Buffer.byteLength(plan.bytes) && (state.invalid || stable(state.last) !== stable(bridgeClear(plan.sessionId)))) {
+    if (optional) return null
+    throw bridgeError('transcript restoration witness changed')
+  }
+  return { plan, state, partial: extra < Buffer.byteLength(plan.bytes) }
+}
+
+async function restoreBridge(row, save, inspect, optional = false, allowLater = true) {
+  const recovery = await bridgeRecovery(row, optional)
+  if (!recovery) return
+  const { plan, partial, restoring } = recovery
+  if (restoring) return appendBridge(row.bridgeUndo, inspect, true, save)
+  if (!allowLater && recovery.state.length > plan.length + Buffer.byteLength(plan.bytes)) throw bridgeError('newer transcript content prevents bridge restoration')
+  if (partial) await appendBridge(plan, inspect, true, save)
+  const ready = await bridgeRecovery(row, optional)
+  if (!ready) return
+  row.bridgeUndo = bridgePlan(plan, ready.state, plan.original)
+  await save()
+  await appendBridge(row.bridgeUndo, inspect)
+}
+
+async function bridgeProblems(rows, optional = false) {
+  const problems = []
+  const related = Map.groupBy(rows, row => row.targetId ?? row.id)
+  for (const row of rows) {
+    try {
+      await bridgeRecovery(row, optional, related.get(row.targetId ?? row.id).map(row => row.targetRecordId ?? row.recordSnapshot?.sessionId))
+    } catch (error) { problems.push(`${row.title} | ${error.message}`) }
+  }
+  return problems
+}
+
+async function bridgeIntact(row) {
+  if (!row.bridgeAppend) return true
+  const plan = row.bridgeAppend
+  return bridgeFile(plan, false, async handle => {
+    const state = await bridgeRead(plan, handle, false)
+    return state.prefixSha === plan.sha && state.tail.equals(Buffer.from(plan.bytes))
+  }).catch(() => false)
+}
+
 async function rehomeOne(s, to, journal, guard) {
-  const transcriptBefore = await fingerprint(s.transcript)
-  if (s.transcriptFingerprint && transcriptBefore !== s.transcriptFingerprint) throw new Error('source changed since inventory')
-  const sourceSha = sha(await readFile(s.transcript))
-  const transcriptFingerprint = await fingerprint(s.transcript)
-  if (transcriptFingerprint !== transcriptBefore) throw new Error('source changed while reading')
-  if (!s.contentSha || sourceSha !== s.contentSha) throw new Error('source changed since inventory')
-  if (!s.snapshot) throw new Error('source analysis unavailable')
+  const { fingerprint: transcriptFingerprint, append } = await bridgeSource(s, to, guard)
   const sidecarRoot = path.join(path.dirname(s.transcript), s.id)
-  const sidecarFingerprint = (await treeFingerprint(sidecarRoot)).fingerprint
-  if (!s.sidecar.fingerprint || sidecarFingerprint !== s.sidecar.fingerprint) throw new Error('source sidecars changed since inventory')
-  const sourceSidecars = { ...s.sidecar, fingerprint: sidecarFingerprint }
+  const sidecarTree = await treeFingerprint(sidecarRoot)
+  if (!s.sidecar.fingerprint || !sameTree(s.sidecar, sidecarTree)) throw new Error('source sidecars changed since inventory')
+  const sourceSidecars = { ...s.sidecar, fingerprint: sidecarTree.fingerprint, canonicalRoot: sidecarTree.canonicalRoot }
   const sourceRecord = await readFile(s.file, 'utf8')
   const current = JSON.parse(sourceRecord)
   if (current.cliSessionId !== s.id || !validDesktopRecord({ file: s.file, record: current })) throw new Error('source Desktop record changed identity')
   if (recordSemantic(current) !== s.recordSemantic) throw new Error('source Desktop record changed since inventory')
   if (current.forkedFromSessionId !== s.record.forkedFromSessionId) throw new Error('source Desktop lineage changed since inventory')
-  if (!s.taskFamily && (current.scheduledTaskId || current.notifySessionId)) throw new Error('source Desktop ownership changed since inventory')
+  if (!s.taskFamily && (current.notifySessionId || current.scheduledTaskId && (!s.coldRun || coldBlocked(current, [s.account.taskFile, to.taskFile].map(file => ({ taskSessions: guard.taskSessions.get(file) })))))) throw new Error('source Desktop ownership changed since inventory')
   if (guard.taskSessions.get(s.account.taskFile).has(current.sessionId)) throw new Error('source scheduled task ownership changed since inventory')
   if ((guard.taskSessions.get(to.taskFile).registry?.scheduledTasks ?? []).some(task => task.notifySessionId === current.sessionId &&
     !s.taskFamily?.replaced?.some(row => stable(row.task) === stable(task)))) throw new Error('target scheduled task collision')
@@ -2079,7 +2588,7 @@ async function rehomeOne(s, to, journal, guard) {
   const title = (current.title ?? '').trim() || s.title || 'Untitled'
   const record = path.join(to.dir, path.basename(s.file))
   const sourceRecordSha = sha(sourceRecord)
-  const placed = { ...current, bridgeSessionIds: [] }
+  const placed = { ...without(current, ACCOUNT_ERROR_KEYS), bridgeSessionIds: [] }
   const recordText = jsonText(placed)
   const recordSha = sha(recordText)
   await journal({ strategy: 'rehome', recordSha })
@@ -2095,11 +2604,30 @@ async function rehomeOne(s, to, journal, guard) {
   ])
   if (afterTranscriptFingerprint !== transcriptFingerprint) throw new Error('source changed during move')
   if (sha(afterRecord) !== sourceRecordSha) throw new Error('source Desktop record changed during move')
-  if (afterSidecars.fingerprint !== sourceSidecars.fingerprint) throw new Error('source sidecars changed during move')
+  if (!sameTree(sourceSidecars, afterSidecars)) throw new Error('source sidecars changed during move')
   guard.check?.()
+  let placedFingerprint = transcriptFingerprint
+  if (append) {
+    await journal({ bridgeAppend: append }, true)
+    let after
+    try { after = await appendBridge(append, guard.inspect) }
+    catch (error) {
+      if (error.bridgeUntouched) await journal({ bridgeAppend: null }, true)
+      throw error
+    }
+    placedFingerprint = after.fingerprint
+    append.applied = true
+    await journal({ bridgeAppend: append }, true)
+    const sourceSha = s.contentSha
+    for (const member of guard.sources) if (member.transcript === s.transcript && member.contentSha === sourceSha && member.transcriptFingerprint === transcriptFingerprint) {
+      member.contentSha = after.sha
+      member.transcriptFingerprint = placedFingerprint
+      member.bridgeAppend = append
+    }
+  }
   for (const member of s.members ?? [s]) {
     member.strategy = 'rehome'
-    member.transcriptFingerprint = transcriptFingerprint
+    member.transcriptFingerprint = placedFingerprint
     member.sidecar = { ...member.sidecar, fingerprint: sourceSidecars.fingerprint }
   }
   return {
@@ -2113,14 +2641,15 @@ async function rehomeOne(s, to, journal, guard) {
     targetDir: sourceSidecars.count ? path.join(path.dirname(s.transcript), s.id) : null,
     record,
     recordSha,
-    recordSnapshot: snapshotOf(placed),
+    recordSnapshot: recordSnapshot(placed),
     recordSemantic: recordSemantic(placed),
     targetRecordId: current.sessionId,
     taskFile: to.taskFile,
     taskOwned: false,
     ...(s.taskFamily ? { taskFamily: s.taskFamily.key } : {}),
-    transcriptFingerprint,
-    sidecars: { count: sourceSidecars.count, bytes: sourceSidecars.bytes, fingerprint: sourceSidecars.fingerprint },
+    transcriptFingerprint: placedFingerprint,
+    ...(append ? { bridgeAppend: append } : {}),
+    sidecars: { count: sourceSidecars.count, bytes: sourceSidecars.bytes, fingerprint: sourceSidecars.fingerprint, canonicalRoot: sourceSidecars.canonicalRoot },
     events: s.roots.size
   }
 }
@@ -2131,12 +2660,13 @@ const knownOf = (row) => ({
 })
 const artifacts = (row) => row.strategy === 'rehome' ? [row.record] : [row.targetTranscript, row.targetDir, row.record].filter(Boolean)
 const retiredCount = (receipt) => (receipt.superseded ?? []).filter((p) => p.source).length
+const retiredFiles = receipt => new Set((receipt.superseded ?? []).filter(row => row.source).flatMap(row => row.moved.map(([file]) => file)))
 const ownership = (row, liveWorkers, bridges = true) => {
   const record = desktopRecordOf(row)
   return [
     bridges && record.bridgeSessionIds?.length ? 'Remote Control bridge' : null,
     bridges && row.bridge ? 'transcript bridge' : null,
-    record.scheduledTaskId ? 'scheduled task' : null,
+    record.scheduledTaskId && !row.coldRun ? 'scheduled task' : null,
     record.notifySessionId ? 'notification route' : null,
     row.taskOwned ? 'scheduled task registry' : null,
     row.worker || ownsWorker(liveWorkers, row.id, record.sessionId) ? 'running worker' : null
@@ -2170,9 +2700,9 @@ export const receiptSummary = (receipt) => {
   const local = (receipt.failed ?? []).filter(row => !row.cloudAccount)
   const notMoved = [...new Map(local.flatMap(row => (row.sources ?? []).map(source => ({ ...source, error: row.error, cause: failureCause(row.error) })))
     .map(row => [localFailureKey(row), row])).values()]
-  return { moved: receipt.sessions?.length ?? 0, notMoved,
+  return { moved: receipt.finalizing ? receipt.appendCheckpoint?.sessions ?? 0 : receipt.sessions?.length ?? 0, notMoved,
     groups: [...Map.groupBy(notMoved, row => row.cause)].map(([cause, records]) => ({ cause, records })),
-    attention: (receipt.failed ?? []).filter(row => row.cloudAccount ? actionableCloudFailure(receipt, row) : !row.sources?.length) }
+    attention: (receipt.failed ?? []).filter(row => row.cloudAccount ? actionableCloudFailure(receipt, row) : !row.sources?.length), kept: (receipt.failed ?? []).filter(keptCopy(receipt)) }
 }
 
 async function projectLocalFailures(receipt, paths, project = true) {
@@ -2228,9 +2758,10 @@ async function projectLocalFailures(receipt, paths, project = true) {
     if (links.length) failure.blockedByLocal = links
     else delete failure.blockedByLocal
   }
+  const kept = keptCopy(receipt)
   for (const check of receipt.cloudChecks ?? []) {
     if (['complete', 'cancelled'].includes(check.status)) continue
-    const failures = (receipt.failed ?? []).filter(row => cloudTagged(row, check))
+    const failures = (receipt.failed ?? []).filter(row => cloudTagged(row, check) && !kept(row))
     const blocked = failures.length && failures.every(row => row.blockedByLocal?.length) && !check.waiting?.length && check.checkedAt && !receipt.cloudError
     if (blocked) check.status = 'blocked-local'
     else if (check.status === 'blocked-local') check.status = 'failed'
@@ -2250,10 +2781,11 @@ async function targetChanges(row, liveWorkers, checkShared = true, allowRecordDr
     const currentFingerprint = await fingerprint(row.targetTranscript).catch(() => null)
     if (!currentFingerprint) changes.push('transcript missing')
     else if (checkShared && row.transcriptFingerprint && currentFingerprint !== row.transcriptFingerprint) changes.push('transcript')
+    else if (checkShared && !await bridgeIntact(row)) changes.push('transcript')
     const targetDir = row.targetDir ?? path.join(path.dirname(row.targetTranscript), row.targetId)
     const sidecarsExist = !row.sidecars?.count || await exists(targetDir)
     if (!sidecarsExist) changes.push('sidecars missing')
-    else if (checkShared && row.sidecars?.fingerprint && (await treeFingerprint(targetDir).catch(() => null))?.fingerprint !== row.sidecars.fingerprint) {
+    else if (row.sidecars?.canonicalRoot && await mappedPath(targetDir).catch(() => null) !== row.sidecars.canonicalRoot || checkShared && row.sidecars?.fingerprint && !sameTree(row.sidecars, await treeFingerprint(targetDir).catch(() => null))) {
       changes.push('sidecars')
     }
   } else {
@@ -2269,7 +2801,7 @@ async function targetChanges(row, liveWorkers, checkShared = true, allowRecordDr
       const record = JSON.parse(currentRecord)
       if (allowRecordDrift && row.recordSnapshot) {
         const rewound = row.strategy === 'rehome' && record.cliSessionId !== row.targetId && UUID.test(record.cliSessionId ?? '') &&
-          Array.isArray(record.priorCliSessionIds) && record.priorCliSessionIds.includes(row.targetId) &&
+          priorSessions(record).includes(row.targetId) &&
           (await stat(path.join(path.dirname(row.targetTranscript), `${record.cliSessionId}.jsonl`)).catch(() => null))?.isFile()
         recordChanged = !validDesktopRecord({ file: row.record, record }) ||
           ['sessionId', 'cwd', 'originCwd'].some(key => record[key] !== row.recordSnapshot[key]) ||
@@ -2349,7 +2881,7 @@ async function verify(rows, report = () => {}, check = () => {}) {
       const targetDir = r.targetDir ?? path.join(path.dirname(r.targetTranscript), r.targetId)
       const currentFingerprint = await fingerprint(r.targetTranscript).catch(() => null)
       if (!currentFingerprint || currentFingerprint !== r.transcriptFingerprint) flag('transcript', r)
-      if ((await treeFingerprint(targetDir).catch(() => null))?.fingerprint !== r.sidecars.fingerprint) flag('sidecars', r)
+      if (!sameTree(r.sidecars, await treeFingerprint(targetDir).catch(() => null))) flag('sidecars', r)
       const raw = await readFile(r.record, 'utf8').catch(() => null)
       if (!raw || sha(raw) !== r.recordSha) flag('desktop', r)
       check()
@@ -2359,7 +2891,7 @@ async function verify(rows, report = () => {}, check = () => {}) {
   }
   const mark = (v) => (v ? `✗ ${v}` : '✓')
   const lines = [
-    `transcripts unchanged ${mark(bad.transcript)}`,
+    `chat messages unchanged ${mark(bad.transcript)}`,
     `sidecars unchanged ${mark(bad.sidecars)}`,
     `desktop ${mark(bad.desktop)}`
   ]
@@ -2374,6 +2906,9 @@ async function latestReceipt(paths) {
   const file = path.join(paths.state, name)
   const receipt = await readReceipt(file).catch(() => null)
   if (!receipt) return { name, file, corrupt: true }
+  if (!receipt.writer && (receipt.finalizing && receipt.appendCheckpoint && receipt.appendCheckpoint.taskTransfers === undefined || receipt.pending && !['rehome', 'remote'].includes(receipt.pending.strategy))) {
+    throw Object.assign(new Error(OLDER_MOVE), { code: 'OLDER_MOVE', file })
+  }
   const before = stable(receipt)
   if (!needsRecovery(receipt)) await projectLocalFailures(receipt, paths)
   return { name, file, receipt, projected: stable(receipt) !== before }
@@ -2397,63 +2932,67 @@ async function deferredWorkflow(paths, latest) {
     const sources = [...new Map(receipt.held.flatMap((row) => row.sources).map((row) => [`${row.account}/${row.org}`, { account: row.account, org: row.org, label: accountLabel(row) }])).values()]
     return { ...latest, mode: 'local', sources }
   }
-  if (legacyLocalFailures(receipt).length) return { ...latest, mode: 'local', sources: receipt.fromAccounts }
   const sources = openCloudChecks(receipt)
+  if (!sources.length && receipt.localStopped && !receipt.localCancelledAt) return { ...latest, mode: 'partial', sources: receipt.fromAccounts.filter(source => receiptSummary(receipt).notMoved.some(row => sameAccount(row, source))) }
   return sources.length ? { ...latest, mode: 'cloud', sources } : null
 }
 
-const saveText = async (file, text, before = () => {}) => {
+const syncPath = async file => {
+  const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW)
+  try { await handle.sync() } finally { await handle.close() }
+}
+
+const saveText = async (file, text, before = () => {}, durable = false) => {
   const temp = `${file}.${process.pid}.${randomUUID()}.tmp`
   try {
     await writeFile(temp, text, { flag: 'wx', mode: 0o600 })
+    if (durable) await syncPath(temp)
     await before()
     await rename(temp, file)
+    if (durable) await syncPath(path.dirname(file))
+    productive()
     return text
   } finally {
     await unlink(temp).catch(() => {})
   }
 }
 
-const saveJson = (file, value, spacing = 2) => saveText(file, jsonText(value, spacing))
+const saveJson = (file, value, spacing = 2, durable = false) => saveText(file, jsonText(value, spacing), undefined, durable)
 
-async function* journalLines(file) {
-  let rest = Buffer.alloc(0)
-  try {
-    for await (const chunk of createReadStream(file)) {
-      let data = rest.length ? Buffer.concat([rest, chunk]) : chunk, start = 0, end
-      while ((end = data.indexOf(10, start)) !== -1) {
-        yield data.toString('utf8', start, end)
-        start = end + 1
-      }
-      rest = data.subarray(start)
-    }
-  } catch (error) {
-    if (error.code === 'ENOENT') return
-    throw error
-  }
-}
-
-const slimSessions = (rows) => {
-  if (Array.isArray(rows)) for (const row of rows) if (row?.recordSnapshot) row.recordSnapshot = snapshotOf(row.recordSnapshot)
-  return rows
-}
-
-async function readReceipt(file) {
+export async function readReceipt(file) {
   const receipt = await readJson(file)
-  slimSessions(receipt.sessions)
-  for await (const line of journalLines(`${file}.journal`)) {
+  const handle = await open(`${file}.journal`, 'r').catch((error) => {
+    if (error.code === 'ENOENT') return null
+    throw error
+  })
+  if (!handle) return receipt
+  const apply = line => {
     const patch = JSON.parse(line)
-    slimSessions(patch.sessions)
     if (!Number.isSafeInteger(patch.sequence) || patch.sequence < 1) throw new Error('Invalid move journal sequence')
-    if (patch.sequence <= (receipt.journalSequence ?? 0)) continue
+    if (patch.sequence <= (receipt.journalSequence ?? 0)) return
     if (patch.sequence !== (receipt.journalSequence ?? 0) + 1) throw new Error('Incomplete move journal')
     for (const key of ['sessions', 'failed', 'retained']) {
       if (!Array.isArray(patch[key])) throw new Error('Invalid move journal entries')
-      if (patch[key].length) (receipt[key] ??= []).push(...patch[key])
+      for (const row of patch[key]) (receipt[key] ??= []).push(row)
     }
     receipt.pending = patch.pending
     receipt.journalSequence = patch.sequence
   }
+  try {
+    let parts = [], length = 0
+    for await (const chunk of handle.createReadStream({ autoClose: false })) {
+      productive()
+      let start = 0
+      for (let end = chunk.indexOf(10); end >= 0; end = chunk.indexOf(10, start)) {
+        const part = chunk.subarray(start, end)
+        apply((parts.length ? Buffer.concat([...parts, part], length + part.length) : part).toString('utf8'))
+        parts = []
+        length = 0
+        start = end + 1
+      }
+      if (start < chunk.length) { parts.push(chunk.subarray(start)); length += chunk.length - start }
+    }
+  } finally { await handle.close() }
   return receipt
 }
 
@@ -2467,11 +3006,15 @@ async function placementJournal(file, receipt, check = () => {}) {
   const handle = await open(name, 'ax', 0o600)
   const sizes = Object.fromEntries(['sessions', 'failed', 'retained'].map(key => [key, receipt[key]?.length ?? 0]))
   return {
-    save: async () => {
+    save: async (durable = false) => {
       check()
       const patch = { sequence: (receipt.journalSequence ?? 0) + 1, pending: receipt.pending ?? null }
       for (const key of Object.keys(sizes)) patch[key] = (receipt[key] ?? []).slice(sizes[key])
-      try { await handle.writeFile(jsonText(patch, 0)) }
+      try {
+        await handle.writeFile(jsonText(patch, 0))
+        if (durable) { await handle.sync(); await syncPath(file); await syncPath(path.dirname(file)) }
+        productive()
+      }
       catch (error) { error.code = 'JOURNAL_WRITE'; throw error }
       receipt.journalSequence = patch.sequence
       for (const key of Object.keys(sizes)) sizes[key] = receipt[key]?.length ?? 0
@@ -2508,6 +3051,7 @@ async function park(plan, before = async () => {}) {
       if (LOCAL_RECORD.test(path.basename(original, '.json')) && await exists(`${original}.tmp`)) throw new Error(`Desktop record has a new pending update: ${path.basename(original)}`)
       await mkdir(path.dirname(parked), { recursive: true })
       await rename(original, parked)
+      productive()
     }
   }
 }
@@ -2591,7 +3135,7 @@ async function taskTransferProblems(transfers, paths, inspect, partial = false, 
         }
       }
       if (family.tasks.length && (selected.every(Boolean) || !partial && (selected[0] || !selected[1]))) throw new Error('scheduled task ownership changed')
-    } catch (error) { if (error.code === 'RESTART_CAPACITY') throw error; problems.push(error.message) }
+    } catch (error) { if (['MOVE_STALLED', 'RESTART_REOPENED'].includes(error.code)) throw error; problems.push(error.message) }
   }
   return [...new Set(problems)]
 }
@@ -2648,11 +3192,12 @@ async function finishUndo(receipt, file, paths, options = {}) {
   const problems = [
     ...await restoreProblems(superseded, root),
     ...await restoreProblems(undoing, root),
+    ...await bridgeProblems(receipt.sessions, true),
     ...await activationProblems(receipt),
     ...await taskTransferProblems(receipt.taskTransfers, paths, inspector(paths, options), true, options.check)
   ]
   if (await exists(path.join(dest, 'receipt.json'))) problems.push('undo receipt path occupied')
-  const liveWorkers = workers()
+  const liveWorkers = workers(inspector(paths, options)())
   for (const row of receipt.sessions) {
     if (ownsWorker(liveWorkers, row.targetId, row.targetRecordId)) problems.push(`${row.title} | running worker kept in destination`)
     if (!row.taskFamily && row.taskFile && (await taskSessions(row.taskFile)).has(row.targetRecordId ?? `local_${row.targetId}`) !== row.taskOwned) problems.push(`${row.title} | scheduled tasks changed`)
@@ -2666,6 +3211,7 @@ async function finishUndo(receipt, file, paths, options = {}) {
     await restore(superseded, root, options.check)
     await park(undoing, async () => options.check?.())
     await restoreActivations(receipt)
+    for (const row of receipt.sessions) await restoreBridge(row, () => saveJson(file, receipt, 2, true), inspect, true)
     await writeTaskRegistrations(receipt.taskTransfers, 'source', true, paths, inspect, options.check)
     await mkdir(dest, { recursive: true })
   } catch (error) { failure = error }
@@ -2689,7 +3235,7 @@ async function finishUndo(receipt, file, paths, options = {}) {
   return { receipt, dest }
 }
 
-async function rollbackTarget(row, dest, liveWorkers = workers()) {
+async function rollbackTarget(row, dest, liveWorkers = workers(), before = () => {}) {
   const locateArtifact = async (original) => {
     const parked = path.join(dest, path.basename(original))
     const [hasOriginal, hasParked] = await Promise.all([exists(original), exists(parked)])
@@ -2715,9 +3261,12 @@ async function rollbackTarget(row, dest, liveWorkers = workers()) {
     }
     if (row.taskFile && (await taskSessions(row.taskFile)).has(row.targetRecordId ?? `local_${row.targetId}`) !== row.taskOwned) changes.push('scheduled tasks changed')
     if (ownsWorker(liveWorkers, row.targetId, row.targetRecordId)) changes.push('running worker')
-    if (!changes.length && record.move) {
-      await mkdir(dest, { recursive: true })
-      await rename(record.original, record.parked)
+    if (!changes.length) {
+      await before()
+      if (record.move) {
+        await mkdir(dest, { recursive: true })
+        await rename(record.original, record.parked)
+      }
     }
     return changes
   }
@@ -2758,7 +3307,8 @@ async function reconcile(paths, options = {}) {
       const pending = await recoveryPending(paths)
       if ((!options.receiptFile || pending?.file === options.receiptFile) && (pending?.receipt?.undoing || pending?.receipt?.remoteUndoing?.length)) result = { title: 'Undo pending', error: 'Finish undo to continue', pendingUndo: [...new Set((pending.receipt.remoteUndoing ?? []).map(loginLabel))] }
     }
-    result ??= await reconcileFiles(paths, options)
+    const pending = await recoveryPending(paths)
+    result ??= (options.background || options.automatic) && pending?.receipt?.localRecovery?.blocked ? { title: 'Move recovery blocked', error: pending.receipt.localRecovery.blocked } : await reconcileFiles(paths, options)
   } finally {
     if (interrupted) {
       paths = { ...paths, claudeApp: restart.app ?? paths.claudeApp }
@@ -2788,6 +3338,13 @@ async function reconcileFiles(paths, options = {}) {
     return { title: p.name, error: 'corrupt receipt set aside' }
   }
   const { receipt } = p
+  const failedDirectory = path.join(paths.state, 'quarantine', receipt.at, 'failed', UUID.test(receipt.localRecovery?.rollback ?? '') ? receipt.localRecovery.rollback : '')
+  const bridgeRows = receipt.undoing ? receipt.sessions ?? [] : receipt.remotePending ? [] : [
+    ...(receipt.pending ? [receipt.pending] : []),
+    ...(receipt.finalizing ? (receipt.sessions ?? []).slice(receipt.appendCheckpoint?.sessions ?? 0) : [])
+  ]
+  const bridgeIssues = await bridgeProblems(bridgeRows, Boolean(receipt.undoing))
+  if (bridgeIssues.length) return { title: 'bridge recovery blocked', error: bridgeIssues.join(', '), problems: bridgeIssues }
   const inspect = inspector(paths, options)
   const taskTransfers = recoveryFamilies(receipt)
   const taskProblems = await taskTransferProblems(taskTransfers, paths, inspect, true, options.check)
@@ -2830,33 +3387,31 @@ async function reconcileFiles(paths, options = {}) {
       return { title: row.title, error: `Remote Control recovery blocked: ${error.message}` }
     }
   }
+  const recovered = []
   if (receipt.retiring) {
     const plan = receipt.retiring
     const root = path.join(paths.state, 'quarantine')
     const blocked = await restoreProblems(plan, root, true)
     if (blocked.length) return { title: 'retirement recovery blocked', error: blocked.join(', '), problems: blocked }
-    await restore(plan, root)
+    await restore(plan, root, options.check)
     receipt.retiring = null
-    if (!receipt.appendCheckpoint && !receipt.taskTransfers?.length) {
-      receipt.finalizing = false
-      cancelCloudChecks(receipt)
-      await saveJson(p.file, receipt)
-      return { title: `${plan.length} retirement entries`, error: 'interrupted retirement rolled back' }
-    }
+    recovered.push({ title: `${plan.length} retirement entries`, error: 'interrupted retirement rolled back' })
   }
-  const recovered = []
   if (receipt.pending) {
     const { id, title, targetId, made, strategy, creationRequired, created } = receipt.pending
-    if (!['rehome', 'remote'].includes(strategy)) throw new Error('unsupported pending receipt strategy')
     const found = creationRequired ? await stat(made[0]).catch(() => null) : null
     const foreign = creationRequired && found && (!created || found.dev !== created.dev || found.ino !== created.ino)
+    try { await restoreBridge(receipt.pending, () => saveJson(p.file, receipt, 2, true), inspect) }
+    catch (error) { return { title: 'bridge recovery blocked', error: error.message } }
     const used = strategy === 'rehome'
       ? await readFile(made[0]).then((raw) => Boolean(receipt.pending.recordSha && sha(raw) !== receipt.pending.recordSha), () => false)
       : await changed(made[0], targetId, knownOf(receipt.pending))
     if ((used || foreign) && taskTransfers.some(family => family.recordIds.includes(path.basename(made[0], '.json')))) return { title: 'scheduled task recovery blocked', error: 'scheduled task target record changed, recovery remains pending' }
-    if (!used && !foreign) await quarantine(made, path.join(paths.state, 'quarantine', receipt.at, 'failed'))
-    const changedCopy = strategy === 'rehome' ? 'target record' : 'remote rescue'
-    const error = foreign ? 'interrupted, independently created target left in place' : used ? `interrupted, ${changedCopy} changed since, left in place` : 'interrupted'
+    if (!used && !foreign) await quarantine(made, failedDirectory, () => {
+      options.check?.(true)
+      if (ownsWorker(workers(inspect()), targetId, path.basename(made[0], '.json'))) throw new Error('A running worker owns the unfinished record. Recovery remains pending.')
+    })
+    const error = foreign ? 'interrupted, independently created target left in place' : used ? 'interrupted, target record changed since, left in place' : 'interrupted'
     receipt.failed.push({ id, title, targetId, artifacts: made, retained: used && !foreign, error })
     if (used && !foreign) receipt.retained = [...(receipt.retained ?? []), { id, title, targetId, artifacts: made }]
     receipt.pending = null
@@ -2866,17 +3421,21 @@ async function reconcileFiles(paths, options = {}) {
     const checkpoint = receipt.appendCheckpoint
     const root = path.join(paths.state, 'quarantine')
     const superseded = receipt.superseded.slice(checkpoint?.superseded ?? 0)
-    const blocked = await restoreProblems(superseded, root)
+    const rollingBack = (receipt.sessions ?? []).slice(checkpoint?.sessions ?? 0)
+    const blocked = [...await restoreProblems(superseded, root), ...await bridgeProblems(rollingBack)]
     if (blocked.length) return { title: 'recovery blocked', error: blocked.join(', '), problems: blocked }
     await writeTaskRegistrations(taskTransfers, 'target', false, paths, inspect, options.check)
     await restore(superseded, root, options.check)
     const kept = []
     let rolledBack = 0
-    const dest = path.join(paths.state, 'quarantine', receipt.at, 'failed')
-    const liveWorkers = workers()
-    for (const row of (receipt.sessions ?? []).slice(checkpoint?.sessions ?? 0)) {
+    const dest = failedDirectory
+    const liveWorkers = workers(inspect())
+    for (const row of rollingBack) {
       options.check?.()
-      const changes = await rollbackTarget(row.taskFamily ? { ...row, taskOwned: false } : row, dest, liveWorkers)
+      let changes
+      try { changes = await rollbackTarget(row.taskFamily ? { ...row, taskOwned: false } : row, dest, liveWorkers,
+        () => restoreBridge(row, () => saveJson(p.file, receipt, 2, true), inspect)) }
+      catch (error) { return { title: 'bridge recovery blocked', error: error.message } }
       if (changes.length) {
         kept.push(row)
         receipt.failed.push({ id: row.id, title: row.title, error: `interrupted finalization, ${changes.join(', ')} changed since, left in place` })
@@ -2892,7 +3451,7 @@ async function reconcileFiles(paths, options = {}) {
     receipt.superseded = receipt.superseded.slice(0, checkpoint?.superseded ?? 0)
     receipt.finalizing = false
     receipt.verification = checkpoint?.verification ?? {
-      ok: false,
+      ok: !kept.length,
       problems: kept.map((row) => ({ id: row.targetId, title: row.title, check: 'interrupted finalization' }))
     }
     if (checkpoint) receipt.held = checkpoint.held
@@ -2903,6 +3462,7 @@ async function reconcileFiles(paths, options = {}) {
       error: kept.length ? `${kept.length} changed copies left in place` : 'interrupted finalization rolled back'
     })
   }
+  if (receipt.localRecovery) delete receipt.localRecovery.blocked
   await foldRestartHistory(paths, p.file, receipt)
   await saveJson(p.file, receipt)
   await rm(`${p.file}.journal`, { force: true })
@@ -2921,12 +3481,12 @@ async function witnessed(row, liveWorkers, checkShared = true) {
       treeFingerprint(sidecarRoot).catch(() => null)
     ])
     const sameTask = !row.account?.taskFile || (await taskSessions(row.account.taskFile)).has(desktopRecordOf(row).sessionId) === row.taskOwned
-    const shared = Boolean(currentTranscript) && (!expectedSidecars.count || await exists(sidecarRoot)) && (!checkShared || (currentTranscript === row.transcriptFingerprint && currentSidecars?.fingerprint === expectedSidecars.fingerprint))
-    return shared && sameTask && !ownsWorker(liveWorkers, row.id, desktopRecordOf(row).sessionId)
+    const shared = Boolean(currentTranscript) && (!expectedSidecars.count || await exists(sidecarRoot)) && (!expectedSidecars.canonicalRoot || currentSidecars?.canonicalRoot === expectedSidecars.canonicalRoot) && (!checkShared || (currentTranscript === row.transcriptFingerprint && sameTree(expectedSidecars, currentSidecars)))
+    return shared && sameTask && !ownsWorker(liveWorkers, row.id, desktopRecordOf(row).sessionId) && await bridgeIntact(row)
   }
   const now = await sidecars(row.transcript, row.id).catch(() => null)
   const sameTask = !row.account?.taskFile || (await taskSessions(row.account.taskFile)).has(desktopRecordOf(row).sessionId) === row.taskOwned
-  if (!now || now.sha !== row.sidecar.sha || !sameTask || ownsWorker(liveWorkers, row.id, desktopRecordOf(row).sessionId)) return false
+  if (!now || now.sha !== row.sidecar.sha || row.sidecar.canonicalRoot && now.canonicalRoot !== row.sidecar.canonicalRoot || !sameTask || ownsWorker(liveWorkers, row.id, desktopRecordOf(row).sessionId)) return false
   return await exists(row.transcript) && !(await changed(row.transcript, row.id, { semantic: row.snapshot, semanticVersion: SEMANTIC_VERSION, bridge: row.bridge }))
 }
 
@@ -2947,7 +3507,7 @@ const carrying = (inv, landed, gone = new Set()) => [
 const owners = (sources, carried) => {
   const candidates = new Map(sources.filter(row => row.roots.size).map(row => [row.roots.values().next().value, []]))
   for (const carrier of carried) for (const root of carrier.history.roots) candidates.get(root)?.push(carrier)
-  return sources.map(s => ({ s, owner: candidates.get(s.roots.values().next().value)?.find(carrier => included(s, carrier.history)) })).filter(row => row.owner)
+  return sources.map(s => ({ s, owner: s.sole ? carried.find(carrier => carrier.history.members?.includes(s)) : candidates.get(s.roots.values().next().value)?.find(carrier => included(s, carrier.history)) })).filter(row => row.owner)
 }
 
 async function parentReferences(directories, snapshots = null, check = () => {}) {
@@ -2971,6 +3531,7 @@ async function undoParentProblems(receipt) {
 async function retire(inv, to, receipt, paths, at, problems, save, report = () => {}, check = () => {}, snapshots = null) {
   check(true)
   report('retire', 'checking', { live: true })
+  const retained = new Set()
   const bad = new Set(problems.map((p) => p.id))
   const dest = path.join(paths.state, 'quarantine', at)
   let plan = []
@@ -3055,7 +3616,7 @@ async function retire(inv, to, receipt, paths, at, problems, save, report = () =
     if (!valid) invalid.add(item.by)
   }
   if (invalid.size) {
-    for (const id of invalid) receipt.failed.push({ id, title: 'destination', error: 'destination changed before retirement, source kept' })
+    for (const id of invalid) receipt.failed.push({ id, title: 'destination', error: 'destination changed before retirement, source kept', ...failureIdentity({ members: plan.filter(item => item.by === id && item.source).map(item => sourceRows.get(item.moved[0][0])) }) })
     plan = plan.filter((item) => !invalid.has(item.by))
   }
   const readyPlan = []
@@ -3067,7 +3628,14 @@ async function retire(inv, to, receipt, paths, at, problems, save, report = () =
     } else readyPlan.push(await snapshotPlan(item))
   }
   plan = readyPlan
-  if (!plan.length) return
+  if (!plan.length) return retained
+  const root = path.dirname(dest)
+  const retiringRows = items => items.flatMap(item => item.source ? [sourceRows.get(item.moved[0][0])] : [])
+  const restoreItems = async items => {
+    const blocked = await restoreProblems(items, root, true)
+    if (blocked.length) throw new Error(`retirement rollback blocked: ${blocked.join(', ')}`)
+    await restore(items, root)
+  }
   try {
     const directories = new Set(plan.map(item => path.dirname(item.moved[0][0])))
     const parents = await parentReferences(directories, snapshots, check)
@@ -3077,54 +3645,65 @@ async function retire(inv, to, receipt, paths, at, problems, save, report = () =
       const parent = parents.get(file)
       if (retiring.delete(parent)) kept.push(parent)
     }
+    for (const item of plan) if (item.source && !retiring.has(item.moved[0][0])) retained.add(item.moved[0][0])
     plan = plan.filter(item => retiring.has(item.moved[0][0]))
-    if (!plan.length) return
+    if (!plan.length) return retained
     const checkParents = async (parked = false) => {
       for (const [file, parent] of await parentReferences(directories, snapshots, check)) {
         if (retiring.has(parent) && (parked || !retiring.has(file))) throw new Error(`parent reference changed during retirement: ${file}`)
       }
+    }
+    const carrierSafe = async (id, live) => {
+      const carrier = carriers.get(id)
+      return carrier?.targetId ? !(await targetChanges(carrier, live, carrier.strategy !== 'rehome')).length : carrier ? await untouched(carrier, live, carrier.strategy !== 'rehome') : false
+    }
+    const groups = async (items, work) => {
+      const done = []
+      for (const group of Map.groupBy(items, item => item.by).values()) {
+        try { await work(group); done.push(...group) }
+        catch (error) {
+          if (['MOVE_STALLED', 'RESTART_REOPENED'].includes(error.code)) throw error
+          await restoreItems(group)
+          receipt.failed.push({ id: group[0].id, title: group[0].title, error: error.message, ...failureIdentity({ members: retiringRows(group) }) })
+        }
+      }
+      return done
     }
     receipt.retiring = plan
     await save()
     check(true)
     await checkParents()
     const parkWorkers = workers()
-    await park(plan, async (item) => {
+    const parked = await groups(plan, group => park(group, async (item) => {
       check()
-      const carrier = carriers.get(item.by)
-      const carrierSafe = carrier?.targetId ? !(await targetChanges(carrier, parkWorkers, carrier.strategy !== 'rehome')).length : carrier ? await untouched(carrier, parkWorkers, carrier.strategy !== 'rehome') : false
-      if (!carrierSafe) throw new Error(`destination changed during retirement: ${item.by}`)
-      const carrierId = carrier?.targetId ?? carrier?.id
+      if (!await carrierSafe(item.by, parkWorkers)) throw new Error(`destination changed during retirement: ${item.by}`)
+      const carrier = carriers.get(item.by), carrierId = carrier?.targetId ?? carrier?.id
       if (carrierId && parkWorkers.has(carrierId.toLowerCase())) throw new Error(`running worker changed during retirement: ${item.id}`)
       const row = (item.source ? sourceRows : targetRows).get(item.moved[0][0])
       if (!row || !(await untouched(row, parkWorkers, row.strategy !== 'rehome'))) throw new Error(`${item.source ? 'source' : 'destination'} changed during retirement: ${item.id}`)
-    })
+    }))
     check(true)
     const postWorkers = workers()
-    for (const id of new Set(plan.map((item) => item.by))) {
-      const carrier = carriers.get(id)
-      const carrierSafe = carrier?.targetId ? !(await targetChanges(carrier, postWorkers, carrier.strategy !== 'rehome')).length : carrier ? await untouched(carrier, postWorkers, carrier.strategy !== 'rehome') : false
-      if (!carrierSafe) throw new Error(`destination changed after retirement: ${id}`)
-    }
-    for (const item of plan.filter((entry) => entry.source)) {
-      const row = sourceRows.get(item.moved[0][0])
-      if (!row || !(await witnessed(row, postWorkers, row.strategy !== 'rehome'))) throw new Error(`source changed after retirement: ${item.id}`)
-    }
+    plan = await groups(parked, async group => {
+      if (!await carrierSafe(group[0].by, postWorkers)) throw new Error(`destination changed after retirement: ${group[0].by}`)
+      for (const item of group.filter((entry) => entry.source)) {
+        const row = sourceRows.get(item.moved[0][0])
+        if (!row || !(await witnessed(row, postWorkers, row.strategy !== 'rehome'))) throw new Error(`source changed after retirement: ${item.id}`)
+      }
+    })
     await checkParents(true)
   } catch (error) {
-    if (error.code === 'RESTART_CAPACITY') throw error
-    const root = path.dirname(dest)
-    const blocked = await restoreProblems(plan, root, true)
-    if (blocked.length) throw new Error(`${error.message}; retirement rollback blocked: ${blocked.join(', ')}`)
-    await restore(plan, root)
+    if (['MOVE_STALLED', 'RESTART_REOPENED'].includes(error.code)) throw error
+    await restoreItems(plan)
     receipt.retiring = null
-    receipt.failed.push({ id: null, title: 'retirement', error: error.message })
+    receipt.failed.push({ id: null, title: 'retirement', error: error.message, ...failureIdentity({ members: retiringRows(plan) }) })
     await save()
-    return
+    return retained
   }
   receipt.superseded = [...receipt.superseded, ...plan]
   receipt.retiring = null
   await save()
+  return retained
 }
 
 const REMOTE_OPEN = new Set(['active', 'paused'])
@@ -3136,7 +3715,15 @@ const remoteOpen = (session) => session?.connection_status === 'connected' || Ar
 const remoteBusy = (session) => session?.connection_status !== 'disconnected' ||
   !Array.isArray(session?.client_presence) || session.client_presence.length > 0 ||
   !REMOTE_IDLE.has(session?.worker_status)
-const remoteStateSha = (rows) => sha(stable(rows.filter((row) => ['user', 'assistant'].includes(row.event_type) || row.event_type.startsWith('control_'))))
+const remoteStateSha = (rows) => {
+  const hash = createHash('sha256').update('[')
+  let separator = ''
+  for (const row of rows) if (['user', 'assistant'].includes(row.event_type) || row.event_type.startsWith('control_')) {
+    hash.update(separator).update(stable(row))
+    separator = ','
+  }
+  return hash.update(']').digest('hex')
+}
 
 function remoteActionsPending(session) {
   const metadata = session.external_metadata
@@ -3163,158 +3750,6 @@ async function stableRemoteRows(cloud, id) {
   assertRemoteIdle(after)
   if (after.last_event_at !== marker) throw new Error('Remote Control history changed while reading')
   return { rows, marker, stateSha: remoteStateSha(rows), session: after }
-}
-
-const REMOTE_BLOCKS = new Set(['text', 'thinking', 'redacted_thinking', 'tool_use', 'tool_result', 'tool_reference', 'image', 'document'])
-const REMOTE_RESULT_BLOCKS = new Set(['text', 'tool_reference', 'image', 'document'])
-const RESCUE_RECORD_KEYS = [
-  'classifierSummaryEnabled', 'effort', 'model', 'originCwd', 'remoteMcpServersConfig', 'sessionSettings'
-]
-const jsonLine = (value) => JSON.stringify(value).replace(/\u0085/g, '\\u0085').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')
-
-const supportedRemoteSource = (source, blockType) => {
-  if (!source || typeof source !== 'object' || Array.isArray(source)) return false
-  if (source.type === 'base64') {
-    const media = typeof source.media_type === 'string' && (blockType === 'image' ? source.media_type.startsWith('image/') : source.media_type === 'application/pdf')
-    return media && typeof source.data === 'string' && source.data.length > 0 && source.data.length % 4 === 0 && /^[A-Za-z0-9+/]*={0,2}$/.test(source.data)
-  }
-  if (source.type === 'url') {
-    try { return ['http:', 'https:'].includes(new URL(source.url).protocol) } catch { return false }
-  }
-  if (source.type === 'text') return blockType === 'document' && source.media_type === 'text/plain' && typeof source.data === 'string'
-  return false
-}
-
-const supportedRemoteBlock = (block) => {
-  if (!block || typeof block !== 'object' || !REMOTE_BLOCKS.has(block.type)) return false
-  if (block.type === 'text') return typeof block.text === 'string'
-  if (block.type === 'thinking') return typeof block.thinking === 'string'
-  if (block.type === 'redacted_thinking') return typeof block.data === 'string'
-  if (block.type === 'tool_use') return typeof block.id === 'string' && typeof block.name === 'string' && block.input && typeof block.input === 'object' && !Array.isArray(block.input)
-  if (block.type === 'tool_reference') return typeof block.tool_name === 'string'
-  if (block.type === 'image' || block.type === 'document') return supportedRemoteSource(block.source, block.type)
-  if (typeof block.tool_use_id !== 'string') return false
-  if (typeof block.content === 'string') return true
-  return Array.isArray(block.content) && block.content.every((nested) => REMOTE_RESULT_BLOCKS.has(nested?.type) && supportedRemoteBlock(nested))
-}
-
-const unsupportedRemoteBlock = block => Boolean(block && typeof block.type === 'string' && (!REMOTE_BLOCKS.has(block.type) ||
-  ['image', 'document'].includes(block.type) && typeof block.source?.type === 'string' && !(block.type === 'image' ? ['base64', 'url'] : ['base64', 'url', 'text']).includes(block.source.type) ||
-  block.type === 'tool_result' && Array.isArray(block.content) && block.content.some(row => typeof row?.type === 'string' && (!REMOTE_RESULT_BLOCKS.has(row.type) || unsupportedRemoteBlock(row)))))
-
-function rescuePayloads(rows) {
-  const messages = rows.filter((row) => ['user', 'assistant'].includes(row.event_type))
-  if (!messages.length) throw new Error('Remote Control history has no messages to rescue')
-  for (const row of messages) {
-    const payload = row.payload
-    if (payload.type !== row.event_type || !payload.message || typeof payload.message !== 'object' || payload.message.role !== row.event_type) throw Object.assign(new Error('Remote Control message response changed'), { code: 'CLOUD_HISTORY_UNREADABLE' })
-    const content = payload.message.content
-    if (typeof content !== 'string' && !Array.isArray(content)) throw Object.assign(new Error('Remote Control message content changed'), { code: 'CLOUD_HISTORY_UNREADABLE' })
-    if (Array.isArray(content) && content.some((block) => !supportedRemoteBlock(block))) {
-      const unsupported = content.some(unsupportedRemoteBlock)
-      throw Object.assign(new Error(unsupported ? 'Remote Control history contains an unsupported content block' : 'Remote Control message content is unreadable'), { code: unsupported ? 'CLOUD_CONTENT_UNSUPPORTED' : 'CLOUD_HISTORY_UNREADABLE' })
-    }
-  }
-  return messages
-}
-
-async function rescueRemote(match, to, cloud, journal) {
-  const base = match.target.base.row, title = match.target.title
-  const checkAnchor = async (when) => {
-    const live = workers(), recordId = desktopRecordOf(base).sessionId
-    if (ownsWorker(live, base.id, recordId)) throw Object.assign(new Error('Local rescue anchor is still running'), { code: 'CLOUD_RESCUE_WORKER', localId: base.id, recordId })
-    if (!(await untouched(base, live))) throw new Error(`local rescue anchor changed ${when}`)
-  }
-  await checkAnchor('since inventory')
-  const { rows, session: after } = await stableRemoteRows(cloud, match.session.id)
-  await checkAnchor('while reading remote history')
-  const messages = rescuePayloads(rows)
-  const remoteHistory = conversationFromRows(messages)
-  const remoteMessageSha = sha(stable(messages.map((row) => row.payload.message)))
-  if (sha(stable(remoteHistory)) !== match.conversationSha) throw new Error('Remote Control history changed since inventory')
-
-  const baseRecordFile = base.session?.file ?? base.file
-  const baseRecord = await readJson(baseRecordFile)
-  if (recordSemantic(baseRecord) !== base.recordSemantic) throw new Error('local rescue target changed since inventory')
-  const baseEntries = (await load(base.transcript)).entries
-  const template = baseEntries.findLast((entry) => entry.version) ?? {}
-  const targetId = randomUUID()
-  const targetTranscript = path.join(path.dirname(base.transcript), `${targetId}.jsonl`)
-  const record = path.join(to.dir, `local_${targetId}.json`)
-  const common = {
-    cwd: baseRecord.cwd,
-    entrypoint: template.entrypoint,
-    gitBranch: template.gitBranch ?? null,
-    isSidechain: false,
-    sessionId: targetId,
-    userType: template.userType ?? 'external',
-    version: template.version
-  }
-  const entries = []
-  let parentUuid = null
-  for (const row of messages) {
-    const payload = row.payload
-    const uuid = randomUUID()
-    const entry = {
-      ...common,
-      type: row.event_type,
-      uuid,
-      parentUuid,
-      timestamp: payload.timestamp ?? row.created_at ?? after.last_event_at
-    }
-    if (payload.message) entry.message = structuredClone(payload.message)
-    if (payload.origin !== undefined) entry.origin = payload.origin
-    if (payload.request_id !== undefined) entry.requestId = payload.request_id
-    if (payload.tool_use_result !== undefined) entry.toolUseResult = structuredClone(payload.tool_use_result)
-    if (payload.tool_use_meta !== undefined) entry.toolUseMeta = structuredClone(payload.tool_use_meta)
-    entries.push(entry)
-    parentUuid = uuid
-  }
-  if (sha(stable(entries.filter((entry) => ['user', 'assistant'].includes(entry.type)).map((entry) => entry.message))) !== remoteMessageSha) throw new Error('rescued transcript does not preserve exact remote message payloads')
-  if (sha(stable(conversation(entries))) !== match.conversationSha) throw new Error('rescued transcript does not contain the remote message history')
-  const now = new Date().toISOString()
-  entries.push({ type: 'custom-title', customTitle: title, sessionId: targetId, uuid: randomUUID(), timestamp: now })
-  const transcriptText = `${entries.map(jsonLine).join('\n')}\n`
-  const createdAt = milliseconds(match.session.created_at)
-  const lastActivityAt = milliseconds(after.last_event_at)
-  const settings = Object.fromEntries(RESCUE_RECORD_KEYS.filter((key) => baseRecord[key] !== undefined).map((key) => [key, structuredClone(baseRecord[key])]))
-  const placed = { ...settings, sessionId: `local_${targetId}`, cliSessionId: targetId, cwd: baseRecord.cwd, title, titleSource: 'user', permissionMode: 'default', alwaysAllowedReasons: [], sessionPermissionUpdates: [], isArchived: false, bridgeSessionIds: [], createdAt: createdAt >= 0 ? createdAt : Date.now(), lastActivityAt: lastActivityAt >= 0 ? lastActivityAt : Date.now(), lastFocusedAt: lastActivityAt >= 0 ? lastActivityAt : Date.now(), completedTurns: rows.reduce((turns, row) => Math.max(turns, Number(row.payload?.num_turns) || 0), 0) }
-  const recordText = jsonText(placed)
-  const made = [targetTranscript, record]
-  const targetSemantic = semantic(entries, targetId)
-  await journal({ strategy: 'remote', id: targetId, targetId, made, targetSemantic, targetSemanticVersion: SEMANTIC_VERSION })
-  await writeNew(targetTranscript, transcriptText)
-  await writeNew(record, recordText)
-  const sidecarRoot = path.join(path.dirname(targetTranscript), targetId)
-  const sidecarFingerprint = (await treeFingerprint(sidecarRoot)).fingerprint
-  const remoteEventSha = sha(stable(rows.map((row) => ({ eventType: row.event_type, payload: row.payload, sequence: row.sequence_num }))))
-  return {
-    strategy: 'remote',
-    id: targetId,
-    remoteId: match.session.id,
-    rescueAnchorId: base.id,
-    remoteMessageSha,
-    targetId,
-    title,
-    archived: false,
-    transcript: targetTranscript,
-    targetTranscript,
-    targetDir: null,
-    record,
-    recordSha: sha(recordText),
-    recordSnapshot: snapshotOf(placed),
-    recordSemantic: recordSemantic(placed),
-    targetRecordId: placed.sessionId,
-    taskFile: to.taskFile,
-    taskOwned: false,
-    transcriptFingerprint: await fingerprint(targetTranscript),
-    targetSemantic,
-    targetSemanticVersion: SEMANTIC_VERSION,
-    sidecars: { count: 0, bytes: 0, sha: sha(stable([])), fingerprint: sidecarFingerprint },
-    events: remoteHistory.length,
-    remoteEvents: rows.length,
-    remoteEventSha
-  }
 }
 
 async function waitRemote(cloud, id, statuses) {
@@ -3359,7 +3794,7 @@ async function applyActivation(activation, row) {
   await saveText(activation.record, jsonText(activation.after))
   if (sha(await readFile(activation.record)) !== activation.afterSha) throw new Error('local target activation verification failed')
   row.recordSha = activation.afterSha
-  row.recordSnapshot = snapshotOf(activation.after)
+  row.recordSnapshot = recordSnapshot(activation.after)
   row.recordSemantic = activation.afterSemantic
   row.archived = false
   if (row.session) {
@@ -3408,7 +3843,7 @@ async function rollbackActivation(activation, row = null) {
   if (semantic === activation.afterSemantic) await saveText(activation.record, text)
   if (row) {
     row.recordSha = sha(text)
-    row.recordSnapshot = snapshotOf(restored)
+    row.recordSnapshot = recordSnapshot(restored)
     row.recordSemantic = recordSemantic(restored)
     row.archived = true
     if (row.session) {
@@ -3422,8 +3857,8 @@ function receiptCloudCheck(receipt, cloud) {
   return (receipt.cloudChecks ?? []).find((check) => sameAccount(check, cloud)) ?? null
 }
 
-function clearCloudAttempt(receipt, cloud) {
-  receipt.failed = (receipt.failed ?? []).filter((failure) => !cloudTagged(failure, cloud) || failure.blockedByLocal?.length)
+function clearCloudAttempt(receipt, cloud, retain = () => false) {
+  receipt.failed = (receipt.failed ?? []).filter((failure) => !cloudTagged(failure, cloud) || failure.blockedByLocal?.length || retain(failure))
   receipt.cloudError = null
   if (receipt.verification) {
     const retried = (receipt.verification.problems ?? []).some(problem => cloudTagged(problem, cloud))
@@ -3443,20 +3878,32 @@ function clearCloudAttempt(receipt, cloud) {
 
 function addCloudFailure(receipt, cloud, failure) {
   const check = receiptCloudCheck(receipt, cloud)
-  if (['REMOTE_OPEN', 'CLOUD_RESCUE_WORKER'].includes(failure.code) && check) {
-    check.waiting = [...(check.waiting ?? []), { id: failure.id, title: failure.title, localId: failure.localId ?? null,
-      ...(failure.code === 'CLOUD_RESCUE_WORKER' ? { code: failure.code, recordId: failure.recordId ?? null } : {}) }]
-  } else receipt.failed.push(taggedCloudFailure(cloud, failure))
+  if (failure.code === 'REMOTE_OPEN' && check) check.waiting = [...(check.waiting ?? []), { id: failure.id, title: failure.title, localId: failure.localId ?? null }]
+  else receipt.failed.push(taggedCloudFailure(cloud, failure))
 }
 
-function finishCloudAttempt(receipt, cloud, later = [], waiting = []) {
+function finishCloudAttempt(receipt, cloud, later = [], waiting = [], options = {}) {
   const check = receiptCloudCheck(receipt, cloud)
   if (!check) return null
   const failures = receipt.failed.filter((failure) => cloudTagged(failure, cloud))
+  const budget = memorySignature(options.memory ?? cloud.memory ?? operationMemory())
+  const isolatedId = Object.hasOwn(options, 'isolatedId') ? options.isolatedId : cloud.isolatedId
+  for (const failure of failures) {
+    if (failure.code === 'CLOUD_MEMORY_BUDGET' && isolatedId !== undefined && remoteId(failure.id) === isolatedId) failure.code = 'CLOUD_BUDGET_LIMIT'
+    if (['CLOUD_MEMORY_BUDGET', 'CLOUD_HISTORY_LIMIT', 'CLOUD_BUDGET_LIMIT', 'CLOUD_PARSER_LIMIT'].includes(failure.code)) {
+      failure.limitEngine ??= artifactEngine()
+      if (failure.code !== 'CLOUD_HISTORY_LIMIT') failure.limitBudget ??= budget
+    }
+  }
+  const kept = keptCopy(receipt), open = failures.filter(row => !kept(row))
+  check.attemptEngine = artifactEngine()
+  check.attemptBudget = budget
+  if (open.length && open.every(row => row.code === 'CLOUD_AUTH_PENDING')) check.authRetries = (check.authRetries ?? 0) + 1
+  else delete check.authRetries
   check.waiting = [...new Map([...(check.waiting ?? []), ...waiting].map(row => [row.id, row])).values()]
-  check.status = failures.length ? failures.every(row => row.blockedByLocal?.length) && !check.waiting.length ? 'blocked-local' : 'failed' : check.waiting.length ? 'waiting' : 'complete'
+  check.status = open.length ? open.every(row => row.blockedByLocal?.length) && !check.waiting.length ? 'blocked-local' : 'failed' : check.waiting.length ? 'waiting' : 'complete'
   check.checkedAt = new Date().toISOString()
-  if (failures.length) check.failures = failures.map(({ id, title, error, code }) => ({ id, title, error, ...(code ? { code } : {}) }))
+  if (open.length) check.failures = open.map(({ id, title, error, code, limitEngine, limitBudget }) => ({ id, title, error, ...(code ? { code } : {}), ...(limitEngine ? { limitEngine } : {}), ...(limitBudget ? { limitBudget } : {}) }))
   else delete check.failures
   if (later.length) check.later = later
   else delete check.later
@@ -3486,8 +3933,10 @@ async function archiveCloud(inv, receipt, save, report = () => {}) {
     }
     const liveWorkers = workers()
     const retained = match.target.retained
-    const retainedUnchanged = async () => !retained || await fingerprint(retained.transcript).catch(() => null) === retained.fingerprint &&
-      await readFile(retained.transcript).then(sha).catch(() => null) === retained.contentSha
+    const retainedUnchanged = async () => !retained || await mappedPath(retained.transcript).catch(() => null) === retained.canonicalTranscript &&
+      await artifactStat(retained.canonicalTranscript).then(value => value.signature).catch(() => null) === retained.fingerprint &&
+      await readRegular(retained.canonicalTranscript, retained.fingerprint).then(sha).catch(() => null) === retained.contentSha &&
+      await mappedPath(retained.transcript).catch(() => null) === retained.canonicalTranscript
     const targetOkay = row?.targetId
       ? !(await targetChanges(row, liveWorkers, true)).length
       : row ? await untouched(row, liveWorkers) : false
@@ -3504,7 +3953,7 @@ async function archiveCloud(inv, receipt, save, report = () => {}) {
       const currentConversation = conversationFromRows(current.rows)
       if (sha(stable(currentConversation)) !== match.conversationSha) throw new Error('Remote Control history changed since inventory')
     } catch (error) {
-      addCloudFailure(receipt, inv.cloud, { id: match.session.id, title: match.session.title, error: error.message, code: error.code, localId: match.target.id })
+      addCloudFailure(receipt, inv.cloud, { id: match.session.id, title: match.session.title, error: error.message, code: memoryErrorCode(error), localId: match.target.id })
       progress(report, 'cloud', ++archived, matches.length, cloudProgress(receipt, inv.cloud))
       continue
     }
@@ -3512,7 +3961,7 @@ async function archiveCloud(inv, receipt, save, report = () => {}) {
     try {
       activation = await targetActivation(row, match.target.kind === 'existing' && receipt.sessions.some(session => session.record === row.session?.file && !session.archived))
     } catch (error) {
-      addCloudFailure(receipt, inv.cloud, { id: match.session.id, title: match.session.title, error: error.message, code: error.code, localId: match.target.id })
+      addCloudFailure(receipt, inv.cloud, { id: match.session.id, title: match.session.title, error: error.message, code: memoryErrorCode(error), localId: match.target.id })
       progress(report, 'cloud', ++archived, matches.length, cloudProgress(receipt, inv.cloud))
       continue
     }
@@ -3526,7 +3975,7 @@ async function archiveCloud(inv, receipt, save, report = () => {}) {
       const current = await stableRemoteRows(cloud, pending.id)
       if (current.marker !== pending.lastEventAt) throw new Error('Remote Control history changed before archival')
       if (current.stateSha !== pending.stateSha) throw new Error('Remote Control history or input changed before archival')
-      if (retained && (!await retainedUnchanged() || !await untouched(row, workers()))) throw new Error('Retained local history changed before Remote Control archival')
+      if (retained && (!await retainedUnchanged() || (row?.targetId ? (await targetChanges(row, workers(), true)).length : !await untouched(row, workers())))) throw new Error('Retained local history changed before Remote Control archival')
       if (match.target.matchMode === 'artifacts') {
         const events = remoteEvents(current.rows)
         if (sha(stable(events)) !== match.target.artifactSignature) throw artifactError('remote event identities changed before archival')
@@ -3552,7 +4001,7 @@ async function archiveCloud(inv, receipt, save, report = () => {}) {
           rolledBack = true
         } catch {}
       }
-      addCloudFailure(receipt, inv.cloud, { id: pending.id, title: pending.title, error: error.message, code: error.code, localId: match.target.id })
+      addCloudFailure(receipt, inv.cloud, { id: pending.id, title: pending.title, error: error.message, code: memoryErrorCode(error), localId: match.target.id })
       if (!rolledBack) {
         for (const skipped of matches.slice(index + 1)) addCloudFailure(receipt, inv.cloud, { id: skipped.session.id, title: skipped.session.title, error: 'not attempted while Remote Control recovery is pending' })
       }
@@ -3564,41 +4013,29 @@ async function archiveCloud(inv, receipt, save, report = () => {}) {
   if (receipt.remote?.length) report('cloud', `${count(receipt.remote.length)} source mirrors archived`)
 }
 
-async function rescueCloud(inv, receipt, to, paths, save, report = () => {}) {
-  const rescues = inv.cloud?.matches.filter((match) => match.target.kind === 'rescue') ?? []
-  const rows = []
-  let events = 0
-  progress(report, 'rescue', 0, rescues.length, cloudProgress(receipt, inv.cloud))
-  for (const [i, match] of rescues.entries()) {
-    report('rescue', `Bringing over ${match.session.title || 'Untitled session'}`, { live: true, completed: i, total: rescues.length, title: match.target.title, ...cloudProgress(receipt, inv.cloud) })
-    receipt.pending = { strategy: 'remote', id: match.session.id, title: match.target.title, targetId: null, made: [] }
-    await save()
-    try {
-      const row = await rescueRemote(match, to, inv.cloud.client, async (journal) => { Object.assign(receipt.pending, journal); await save() })
-      receipt.sessions.push(row)
-      rows.push(row)
-      match.target.id = row.targetId
-      events += row.events
-    } catch (error) {
-      await quarantine(receipt.pending.made ?? [], path.join(paths.state, 'quarantine', receipt.at, 'failed'))
-      addCloudFailure(receipt, inv.cloud, { id: match.session.id, title: match.session.title, error: error.message, code: error.code, localId: error.localId, recordId: error.recordId })
-      match.target.failed = true
-    }
-    receipt.pending = null
-    await save()
-    progress(report, 'rescue', i + 1, rescues.length, cloudProgress(receipt, inv.cloud))
-  }
-  return { rows, events }
-}
-
 const cloudIdentity = async (paths, options) => {
   const active = options.active ?? await signedIn(paths, options.processes)
   return !options.active && active.state === 'unknown' && options.cloud && typeof options.cloud !== 'function' ? options.cloud : active
 }
 const cloudScope = (supplied, source) => !supplied || typeof supplied === 'function' || sameAccount(supplied, source)
 const cloudAttemptAt = (receipt, source) => {
-  const key = `${source.account}/${source.org}`, at = receipt.cloudAttempts?.[key] ?? (receipt.automaticCloudAttempt?.key === key ? receipt.automaticCloudAttempt.at : 0)
+  const key = `${source.account}/${source.org}`, at = receipt.cloudAttempts?.[key] ?? 0
   return Number.isFinite(at) && at >= 0 ? at : 0
+}
+const unchangedLimit = (source, row, memory) => source.attemptEngine === artifactEngine() && (row.limitEngine ?? source.attemptEngine) === artifactEngine() &&
+  (row.code === 'CLOUD_HISTORY_LIMIT' || source.attemptBudget === memorySignature(memory) && (row.limitBudget ?? source.attemptBudget) === memorySignature(memory))
+const limitedFailure = (source, row, memory) => ['CLOUD_HISTORY_LIMIT', 'CLOUD_BUDGET_LIMIT', 'CLOUD_PARSER_LIMIT'].includes(row.code) && unchangedLimit(source, row, memory)
+const budgetRetryRows = (source, memory) => [
+  ...(source.waiting ?? []).filter(row => row.code === 'CLOUD_MEMORY_DEFERRED'),
+  ...(source.failures ?? []).filter(row => row.code === 'CLOUD_MEMORY_BUDGET' && unchangedLimit(source, row, memory))
+]
+const historyLimited = (source, memory = operationMemory()) => !source?.waiting?.length && source?.failures?.length && source.failures.every(row => limitedFailure(source, row, memory))
+const cloudRetryAt = (receipt, source, active, now = Date.now(), memory = operationMemory()) => {
+  if (historyLimited(source, memory)) return null
+  const last = cloudAttemptAt(receipt, source)
+  const auth = source.failures?.length && source.failures.every(row => row.code === 'CLOUD_AUTH_PENDING')
+  if (!last || last > now || auth && sameLogin(source, active) && active?.at && source.loginAt !== active.at) return now
+  return last + (auth && (source.authRetries ?? 0) <= 2 ? 15_000 : 60_000)
 }
 
 async function sourceCloud(paths, source, supplied) {
@@ -3646,8 +4083,20 @@ async function restoreRemote(receipt, file, paths, options = {}) {
   }
 }
 
+const unitsOf = rows => {
+  const keys = new Map(rows.flatMap(row => (row.members ?? [row]).map(member => [`${member.account.account}/${member.account.org}/${member.record.sessionId}`, row])))
+  const root = new Map(rows.map(row => [row, row]))
+  const find = row => root.get(row) === row ? row : find(root.get(row))
+  for (const row of rows) for (const member of row.members ?? [row]) {
+    const parent = keys.get(`${member.account.account}/${member.account.org}/${member.record.forkedFromSessionId}`)
+    if (parent) root.set(find(row), find(parent))
+  }
+  return [...Map.groupBy(rows, find).values()]
+}
+
 async function transfer(inv, to, paths, report, context = {}) {
-  context = { ...context, snapshots: context.restart ? new Map() : null }
+  context = { ...context, at: context.existing?.receipt.at ?? context.at ?? stamp(), snapshots: new Map(), sources: inv.sources }
+  const file = context.existing?.file ?? path.join(paths.state, `${context.at}.json`)
   if (context.restart) {
     const batches = new Map(), grouped = new Map()
     for (const family of new Set(inv.move.map(row => row.taskFamily).filter(Boolean))) {
@@ -3663,88 +4112,135 @@ async function transfer(inv, to, paths, report, context = {}) {
     for (const row of new Set([...inv.move, ...inv.sources])) if (grouped.has(row.taskFamily)) row.taskFamily = grouped.get(row.taskFamily)
   }
   const families = [...new Set(inv.move.map(row => row.taskFamily).filter(Boolean))]
-  if (!families.length) return transferRecords(inv, to, paths, report, context)
   const firstCount = context.existing?.receipt.sessions.length ?? 0
   const firstSuperseded = context.existing?.receipt.superseded.length ?? 0
-  context = { ...context, at: context.existing?.receipt.at ?? context.at ?? stamp() }
-  const file = context.existing?.file ?? path.join(paths.state, `${context.at}.json`)
   const emptyCloud = { checked: false, matches: [], blocked: [], waiting: [], later: [] }
   const held = [...(inv.held ?? []), ...families.map(family => {
     const members = inv.sources.filter(row => row.taskFamily === family), row = members[0]
     return { id: row.id, record: row.file, recordId: row.record.sessionId, title: row.title, ...family.from, release: 'scheduler', workers: [],
       sources: members.map(member => ({ id: member.id, file: member.file, ...family.from })) }
   })]
-  const regular = { ...inv, held, cloud: emptyCloud, move: inv.move.filter(row => !row.taskFamily), sources: inv.sources.filter(row => !row.taskFamily) }
-  const total = inv.move.length + (inv.cloud?.matches.filter(match => match.target.kind === 'rescue').length ?? 0)
-  const totals = { move: total, verify: total, retire: regular.sources.length + families.reduce((n, family) => n + family.files.length, 0) }
+  const totals = { move: inv.move.length, verify: inv.move.length, retire: inv.sources.length }
   const completed = { move: 0, verify: 0, retire: 0 }, details = new Map()
   const unitReport = (final = false) => {
     const before = { ...completed }
     return (stage, text, extra) => {
       if (!extra?.live) { details.set(stage, text); return }
-      const phase = stage === 'rescue' ? 'move' : stage
-      if (Object.hasOwn(totals, phase)) {
-        if (extra.total > 0) completed[phase] = before[phase] + extra.completed
-        if (extra.completed !== undefined && (phase === 'move' ? extra.total > 0 : final)) progress(report, phase, completed[phase], totals[phase], { activity: stage, sourceId: extra.sourceId, sourceLabel: extra.sourceLabel, moved: extra.moved })
+      if (Object.hasOwn(totals, stage)) {
+        if (extra.total > 0) completed[stage] = before[stage] + extra.completed
+        if (extra.completed !== undefined && (stage === 'move' ? extra.total > 0 : final)) progress(report, stage, completed[stage], totals[stage], { activity: stage, sourceId: extra.sourceId, sourceLabel: extra.sourceLabel, moved: extra.moved })
       } else if (final) report(stage, text, extra)
     }
   }
-  let result = context.existing && !regular.move.length && !regular.sources.length && !regular.blocked.length && !regular.unreadable.length && !regular.rejected.length
-    ? context.existing : await transferRecords(regular, to, paths, unitReport(), context)
-  if (result?.deferred) return result
-  for (const family of families) {
-    context.check?.(true)
-    const unit = { ...inv, move: inv.move.filter(row => row.taskFamily === family), sources: inv.sources.filter(row => row.taskFamily === family),
-      there: [], blocked: [], unreadable: [], rejected: [], cloud: emptyCloud, cloudRequested: false }
+  const blocked = async reason => {
+    const receipt = await readReceipt(file)
+    receipt.localRecovery = { ...receipt.localRecovery, blocked: reason }
+    receipt.failed.push({ id: null, title: 'Unfinished move', error: reason, ...failureIdentity({ members: inv.sources.filter(row => !retiredFiles(receipt).has(row.file)) }) })
+    await saveJson(file, receipt)
+    return { file, receipt, summary: receiptSummary(receipt), code: 'LOCAL_RECOVERY_BLOCKED', recoveryRequired: true, ok: false, complete: false,
+      reconciled: { title: 'Move recovery blocked', error: reason }, reason }
+  }
+  let result = context.existing
+  const failed = [], orphans = []
+  const attempt = async (unit, family, last, unitHeld, unitReporter = unitReport()) => {
     const existing = result?.file ? { file: result.file, receipt: result.receipt } : context.existing
-    unit.held = (existing?.receipt.held ?? held).filter(row => !row.sources.some(source => family.files.includes(source.file)))
-    if (!existing) Object.assign(unit, { blocked: inv.blocked, unreadable: inv.unreadable, rejected: inv.rejected })
+    const files = unit.sources.map(row => row.file)
+    unit.held = unitHeld ?? existing.receipt.held.filter(row => !row.sources.some(source => files.includes(source.file)))
     try {
-      result = await transferRecords(unit, to, paths, unitReport(), { ...context, existing, taskFamily: family })
-    } catch (error) {
-      if (error.code === 'RESTART_CAPACITY') throw error
-      const failure = { id: null, title: 'Scheduled task family', error: error.message, ...failureIdentity({ members: unit.sources.flatMap(row => row.members ?? [row]) }) }
-      const receipt = await readReceipt(file).catch(error => { if (error.code !== 'ENOENT') throw error; return null })
-      if (!receipt || !receipt.finalizing) {
-        if (!receipt) {
-          const refused = { failed: [failure], sessions: [], superseded: [], verification: { ok: true, problems: [] } }
-          return { receipt: refused, summary: receiptSummary(refused), file: null, ok: false, validationOnly: true }
-        }
-        receipt.failed.push(failure)
-        await saveJson(file, receipt)
-        result = { file, receipt, ok: false }
-        continue
-      }
       context.check?.(true)
-      const recovered = await reconcileFiles(paths, { receiptFile: file, inspect: inv.inspect, check: context.check })
-      const after = await readReceipt(file)
-      if (needsRecovery(after)) return { file, receipt: after, reconciled: recovered, recoveryRequired: true, ok: false }
+      const next = await transferRecords(unit, to, paths, unitReporter, { ...context, existing, taskFamily: family })
+      if (!last) failed.push(...next?.unwound ?? [])
+      return next?.deferred || next?.file || !result?.file ? next : result
+    } catch (error) {
+      if (error.code === 'RESTART_REOPENED' || !context.restart && !family) throw error
+      context.progress?.()
+      const receipt = await readReceipt(file).catch(error => { if (error.code !== 'ENOENT') throw error; return null })
+      if (!last) failed.push(...files)
+      const failure = { id: null, title: family ? 'Scheduled task family' : 'Unfinished move', error: error.message, ...failureIdentity({ members: unit.sources }) }
+      if (!receipt) {
+        orphans.push(...inventoryFailures(unit), failure)
+        return result
+      }
+      const failures = [...receipt.failed], cloudChecks = structuredClone(receipt.cloudChecks), checkpoint = receipt.appendCheckpoint ?? { sessions: 0, superseded: 0 }
+      let after = receipt
+      if (needsRecovery(receipt)) {
+        report('rollback', 'Restoring unfinished work before continuing', { live: true })
+        receipt.localRecovery = { rollback: receipt.localRecovery?.rollback ?? randomUUID() }
+        await saveJson(file, receipt)
+        let recovered
+        try { recovered = await reconcileFiles(paths, { receiptFile: file, inspect: inv.inspect, check: context.check }) }
+        catch (recovery) { return blocked(recovery.message) }
+        after = await readReceipt(file)
+        if (needsRecovery(after) || (after.retained?.length ?? 0) > (receipt.retained?.length ?? 0)) return blocked(needsRecovery(after) && recovered?.error || 'Unfinished work could not be restored consistently')
+        if (after.sessions.length !== checkpoint.sessions || after.superseded.length !== checkpoint.superseded) return blocked('Unfinished placement was not fully restored')
+        Object.assign(after, { failed: failures, cloudChecks, held: (after.held ?? []).flatMap(row => {
+          const sources = row.sources.filter(source => !files.includes(source.file))
+          return sources.length ? [{ ...row, sources }] : []
+        }) })
+        delete after.localRecovery
+      }
       after.failed.push(failure)
       await saveJson(file, after)
-      result = { file, receipt: after, ok: false }
+      return { file, receipt: after, ok: false }
     }
   }
-  const cloud = { ...inv.cloud, matches: (inv.cloud?.matches ?? []).map(match => {
-    const base = match.target.kind === 'rescue' && match.target.base
-    if (!base) return match
-    const parked = result.receipt.superseded.flatMap(row => row.moved).find(([file]) => file === desktopFileOf(base.row))?.[1]
-    if (!parked) return match
-    const row = { ...base.row, file: parked, ...(base.row.session ? { session: { ...base.row.session, file: parked } } : {}) }
-    return { ...match, target: { ...match.target, base: { ...base, row } } }
-  }) }
-  if (cloud.checked) {
-    result = await transferRecords({ ...inv, cloud, move: [], sources: [], targets: [], there: [], blocked: [], unreadable: [], rejected: [], held: result.receipt.held },
-      to, paths, unitReport(true), { ...context, existing: { file, receipt: result.receipt }, wholeOperation: true })
-  } else for (const phase of ['verify', 'retire']) progress(report, phase, completed[phase], totals[phase])
+  const regular = { ...inv, cloud: families.length ? emptyCloud : inv.cloud, move: inv.move.filter(row => !row.taskFamily), sources: inv.sources.filter(row => !row.taskFamily) }
+  if (!families.length || !context.existing || regular.move.length || regular.sources.length || regular.blocked.length || regular.unreadable.length || regular.rejected.length) {
+    result = await attempt(regular, null, false, held, families.length ? unitReport() : report)
+  }
+  if (result?.deferred || result?.recoveryRequired) return result
+  for (const family of families) {
+    const unit = { ...inv, move: inv.move.filter(row => row.taskFamily === family), sources: inv.sources.filter(row => row.taskFamily === family),
+      there: [], blocked: [], unreadable: [], rejected: [], cloud: emptyCloud, cloudRequested: false }
+    if (!result?.file && !context.existing) Object.assign(unit, { blocked: inv.blocked, unreadable: inv.unreadable, rejected: inv.rejected })
+    result = await attempt(unit, family, false, result?.file || context.existing ? null : held.filter(row => !row.sources.some(source => family.files.includes(source.file))))
+    if (result?.deferred || result?.recoveryRequired) return result
+  }
+  if (failed.length && result?.file) {
+    report('recovery', 'Retrying unfinished sessions once', { live: true })
+    const all = await accounts(paths), target = all.find(row => sameAccount(row, to))
+    if (!target) return blocked('The destination account disappeared during recovery')
+    const retrying = new Set(failed)
+    const sources = all.filter(row => inv.fromAccounts.some(source => sameAccount(row, source))).map(row => ({ ...row,
+      sessions: row.sessions.filter(session => retrying.has(session.file)), unreadable: row.unreadable.filter(file => retrying.has(file)) }))
+    const next = await inventory(sources, target, paths, report, { inspect: inv.inspect, processes: inv.inspect(), check: context.check })
+    context = { ...context, sources: next.sources }
+    const covered = new Set([...next.sources, ...next.rejected, ...next.unreadable].map(row => desktopFileOf(row)).filter(file => retrying.has(file)))
+    result.receipt.failed = [...result.receipt.failed.filter(row => row.cloudAccount || !row.sources?.length || row.sources.some(source => !covered.has(source.file))), ...inventoryFailures(next)]
+    const units = [...unitsOf([...next.move, ...next.there].filter(row => !row.taskFamily)).map(rows => [rows, null]),
+      ...[...new Set(next.move.map(row => row.taskFamily).filter(Boolean))].map(family => [next.move.filter(row => row.taskFamily === family), family])]
+    for (const [rows, family] of units) {
+      const members = rows.flatMap(row => row.members ?? [row])
+      result = await attempt({ ...next, move: rows.filter(row => next.move.includes(row)), there: rows.filter(row => next.there.includes(row)),
+        sources: next.sources.filter(row => family ? row.taskFamily === family : members.includes(row)), blocked: [], unreadable: [], rejected: [], cloud: emptyCloud, cloudRequested: false }, family, true)
+      if (result?.deferred || result?.recoveryRequired) return result
+    }
+    if (receiptSummary(result.receipt).notMoved.some(row => retrying.has(row.file))) result.receipt.localStopped = true
+    await saveJson(result.file, result.receipt)
+  }
+  const receipt = result?.receipt
+  if (receipt && !context.existing && !receipt.sessions.length && !receipt.superseded.length && !receipt.remote.length && !receipt.held?.length && !openCloudChecks(receipt).length &&
+    !await exists(path.join(paths.state, 'quarantine', context.at, 'failed'))) {
+    if (result.file) await rm(result.file, { force: true })
+    return { file: null, receipt, summary: receiptSummary(receipt), ok: receiptOkay(receipt), validationOnly: true }
+  }
+  if (!result?.file) {
+    const refused = { failed: orphans, sessions: [], superseded: [], verification: { ok: true, problems: [] } }
+    return orphans.length ? { receipt: refused, summary: receiptSummary(refused), file: null, ok: false, validationOnly: true } : result
+  }
+  if (!families.length && !failed.length) return result
+  if (inv.cloud?.checked && families.length) {
+    result = await transferRecords({ ...inv, move: [], sources: [], targets: [], there: [], blocked: [], unreadable: [], rejected: [], held: result.receipt.held },
+      to, paths, unitReport(true), { ...context, existing: { file, receipt }, wholeOperation: true })
+  } else if (families.length) for (const phase of ['verify', 'retire']) progress(report, phase, completed[phase], totals[phase])
   for (const [stage, text] of details) report(stage, text)
-  const receipt = result.receipt
   if (inv.cloudRequested && (!context.existing || context.refreshCloudChecks)) {
     const current = await accounts(paths)
     receipt.cloudChecks = retainedCloudChecks(receipt, inv, current)
     await saveJson(result.file, receipt)
   }
   const pendingCloud = openCloudChecks(receipt).length
-  return { ...result, summary: receiptSummary(receipt), ok: receiptOkay(receipt), complete: !pendingCloud && !receipt.held?.length, pendingCloud,
+  return { ...result, summary: receiptSummary(receipt), ok: receiptOkay(receipt), complete: !pendingCloud && !receipt.held?.length && !receipt.localStopped, pendingCloud,
     pendingLabels: cloudCheckLabels(receipt), held: receipt.held, added: receipt.sessions.length - firstCount,
     targetChanged: receipt.sessions.length > firstCount || receipt.superseded.slice(firstSuperseded).some(row => !row.source), problems: receipt.verification?.problems ?? [] }
 }
@@ -3767,6 +4263,7 @@ async function transferRecords(inv, to, paths, report, context = {}) {
   const initialFailures = inventoryFailures(inv).flatMap(unheldFailures)
   const receipt = context.existing?.receipt ?? {
     at,
+    writer: VERSION,
     startedAt,
     from: inv.from,
     to: to.label,
@@ -3830,7 +4327,7 @@ async function transferRecords(inv, to, paths, report, context = {}) {
     await writeTaskRegistrations([transfer], 'source', false, paths, inv.inspect, context.check, context.snapshots)
     for (const row of inv.sources) row.taskOwned = false
   }
-  const rehomeGuard = { workers: workers(), taskSessions: new Map(), created: new Map(), check: context.check }
+  const rehomeGuard = { workers: workers(inv.inspect()), inspect: inv.inspect, sources: [...new Set([...context.sources ?? inv.sources, ...inv.move, ...inv.move.flatMap(s => s.members ?? [])])], targets: inv.targets, taskSessions: new Map(), created: new Map(), check: context.check }
   for (const file of new Set([...inv.move.map((row) => row.account.taskFile), to.taskFile])) {
     rehomeGuard.taskSessions.set(file, await taskSessions(file))
   }
@@ -3846,20 +4343,23 @@ async function transferRecords(inv, to, paths, report, context = {}) {
       await journal.save()
       try {
         if (s.record.forkedFromSessionId && !landedRecordIds.has(s.record.forkedFromSessionId)) throw new Error('parent Desktop record did not move')
-        const row = await rehomeOne(s, to, async (patch) => { Object.assign(receipt.pending, patch); await journal.save() }, rehomeGuard)
+        const row = await rehomeOne(s, to, async (patch, durable) => { Object.assign(receipt.pending, patch); await journal.save(durable) }, rehomeGuard)
         receipt.sessions.push(row)
         if (row.targetRecordId) landedRecordIds.add(row.targetRecordId)
       } catch (error) {
-        if (error.code === 'JOURNAL_WRITE' || error.code === 'RESTART_CAPACITY') throw error
+        if (error.code === 'JOURNAL_WRITE' || ['MOVE_STALLED', 'RESTART_REOPENED'].includes(error.code)) throw error
+        if (receipt.pending.bridgeAppend) {
+          try { await restoreBridge(receipt.pending, () => journal.save(true), inv.inspect, false, false) }
+          catch (recovery) { throw bridgeError(`${error.message}. ${recovery.message}`) }
+        }
         const raw = await readFile(made[0]).catch(() => null)
         const created = rehomeGuard.created.get(made[0])
         const found = await stat(made[0]).catch(() => null)
-        const ours = created && found?.dev === created.dev && found?.ino === created.ino
-        const unchanged = ours && raw && receipt.pending.recordSha && sha(raw) === receipt.pending.recordSha
-        if (unchanged) await quarantine(made, path.join(paths.state, 'quarantine', at, 'failed'))
-        const retained = Boolean(ours && raw && !unchanged)
-        if (retained) receipt.retained = [...(receipt.retained ?? []), { id: s.id, title: s.title, targetId, artifacts: made }]
-        receipt.failed.push({ id: s.id, title: s.title, error: error.message, ...failureIdentity(s), ...(retained ? { retained, targetId, artifacts: made } : {}) })
+        if (raw && created && found?.dev === created.dev && found?.ino === created.ino) {
+          if (sha(raw) !== receipt.pending.recordSha) throw error
+          await quarantine(made, path.join(paths.state, 'quarantine', at, 'failed'))
+        }
+        receipt.failed.push({ id: s.id, title: s.title, error: error.message, ...failureIdentity(s) })
       }
       receipt.pending = null
       await journal.save()
@@ -3868,22 +4368,19 @@ async function transferRecords(inv, to, paths, report, context = {}) {
   } finally { await journal?.close() }
   await journal?.compact()
   context.check?.(true)
-  const rescues = inv.cloud?.matches.filter((match) => match.target.kind === 'rescue') ?? []
-  const rescued = await rescueCloud(inv, receipt, to, paths, save, report)
-  const done = receipt.sessions.length
   const { ok, lines, problems } = await verify(receipt.sessions.slice(previousCount), report, context.check)
-  const rescueIds = new Set(rescued.rows.map((row) => row.targetId))
-  const recordedProblems = problems.map((problem) => rescueIds.has(problem.id) ? taggedCloudFailure(inv.cloud, problem) : problem)
   const priorProblems = context.existing ? receipt.appendCheckpoint.verification?.problems ?? [] : []
-  receipt.verification = { ok: ok && receipt.appendCheckpoint?.verification?.ok !== false && !priorProblems.length, problems: [...priorProblems, ...recordedProblems] }
+  receipt.verification = { ok: ok && receipt.appendCheckpoint?.verification?.ok !== false && !priorProblems.length, problems: [...priorProblems, ...problems] }
   await save()
   if (family) {
     const problems = await taskTransferProblems(recoveryFamilies(receipt), paths, inv.inspect, true, context.check, context.snapshots)
     if (problems.length) throw new Error(problems.join(', '))
   }
-  await retire(inv, to, receipt, paths, at, problems, save, report, context.check, context.snapshots)
+  const retained = await retire(inv, to, receipt, paths, at, problems, save, report, context.check, context.snapshots)
+  const unwound = []
   if (family) {
-    if (!ok || inv.sources.some(source => !receipt.superseded.some(row => row.source && row.moved.some(([file]) => file === source.file)))) throw new Error('scheduled task family did not move completely')
+    const retired = retiredFiles(receipt)
+    if (!ok || inv.sources.some(source => !retired.has(source.file))) throw new Error('scheduled task family did not move completely')
     const transfers = receipt.taskTransfers.filter(row => row.key === family.key)
     await writeTaskRegistrations(transfers, 'target', true, paths, inv.inspect, context.check, context.snapshots)
     const tasks = transfers[0].tasks
@@ -3895,7 +4392,43 @@ async function transferRecords(inv, to, paths, report, context = {}) {
     }
     const taskProblems = await taskTransferProblems(transfers, paths, inv.inspect, false, context.check, context.snapshots)
     if (taskProblems.length) throw new Error(taskProblems.join(', '))
+  } else {
+    const retired = retiredFiles(receipt), liveWorkers = workers(inv.inspect())
+    const units = unitsOf([...inv.move, ...inv.there]).filter(rows => rows.some(row => inv.move.includes(row)) &&
+      !rows.flatMap(row => row.members ?? [row]).every(member => retired.has(member.file) || heldFiles.has(member.file) || retained.has(member.file)))
+    if (units.length) {
+      receipt.localRecovery = { rollback: randomUUID() }
+      await save()
+    }
+    const failedDirectory = path.join(paths.state, 'quarantine', at, 'failed', receipt.localRecovery?.rollback ?? '')
+    for (const rows of units) {
+      const ids = new Set(rows.map(row => row.id)), unitFiles = new Set(rows.flatMap(row => row.members ?? [row]).map(member => member.file))
+      const items = receipt.superseded.slice(previousSuperseded).filter(item => item.source ? unitFiles.has(item.moved[0][0]) : ids.has(item.by))
+      await restore(items, path.join(paths.state, 'quarantine'))
+      receipt.superseded = receipt.superseded.filter(item => !items.includes(item))
+      const kept = new Set()
+      for (const row of receipt.sessions.slice(previousCount).filter(row => ids.has(row.id))) {
+        const changes = await rollbackTarget(row, failedDirectory, liveWorkers, () => restoreBridge(row, save, inv.inspect))
+        if (changes.length) {
+          kept.add(row.id)
+          receipt.failed.push({ id: row.id, title: row.title, error: `changed after placement, left in place: ${changes.join(', ')}` })
+        } else receipt.sessions = receipt.sessions.filter(session => session !== row)
+        await save()
+      }
+      const members = rows.filter(row => !kept.has(row.id)).flatMap(row => row.members ?? [row]), files = new Set(members.map(member => member.file))
+      const checks = receipt.verification.problems.filter(problem => ids.has(problem.id)).map(problem => problem.check)
+      receipt.verification.problems = receipt.verification.problems.filter(problem => !ids.has(problem.id))
+      const error = receipt.failed.findLast(row => row.sources?.some(source => files.has(source.file)))?.error ?? (checks.length ? `${checks.join(', ')} changed during the move` : 'the move did not complete')
+      const covered = new Set(receipt.failed.flatMap(row => row.sources ?? []).map(source => source.file))
+      const rest = members.filter(member => !covered.has(member.file))
+      if (rest.length) receipt.failed.push({ id: rest[0].id, title: rest[0].title, error, ...failureIdentity({ members: rest }) })
+      unwound.push(...files)
+      await save()
+    }
+    if (units.length) delete receipt.localRecovery
+    if (unwound.length) receipt.verification.ok = !receipt.verification.problems.length && receipt.appendCheckpoint?.verification?.ok !== false
   }
+  const done = receipt.sessions.length
   if (inv.cloudRequested) {
     const current = await accounts(paths)
     const actual = receipt.fromAccounts.filter((source) => localCloudPending(current.find((account) => sameAccount(account, source))))
@@ -3905,18 +4438,16 @@ async function transferRecords(inv, to, paths, report, context = {}) {
   context.check?.(true)
   receipt.finalizing = false
   delete receipt.appendCheckpoint
-  delete receipt.automaticCloudAttempt
   delete receipt.cloudAttempts
   receipt.failed = receipt.failed.flatMap(unheldFailures)
   await save()
-  if (inv.move.length || rescues.length || context.wholeOperation) {
+  context.sessionProgress?.(receipt)
+  if (inv.move.length || context.wholeOperation) {
     const rehomed = receipt.sessions.filter((row) => row.strategy === 'rehome').length
-    const rescuedCount = receipt.sessions.filter((row) => row.strategy === 'remote').length
     report('move', [
       `${count(done)} ${receipt.verification.ok ? '✓' : 'need verification'}`,
       `${count(receipt.sessions.reduce((n, row) => n + row.events, 0))} events`,
       rehomed ? `${count(rehomed)} zero-copy` : null,
-      rescuedCount ? `${count(rescuedCount)} rescued` : null,
       receipt.failed.length ? `${receipt.failed.length} failed` : null
     ].filter(Boolean).join(' | '))
     if (receipt.verification.ok) report('sidecars', `${count(receipt.sessions.reduce((n, r) => n + r.sidecars.count, 0))} files | unchanged ✓`)
@@ -3929,9 +4460,9 @@ async function transferRecords(inv, to, paths, report, context = {}) {
   const superseded = receipt.superseded.length - retired
   const pendingCloud = openCloudChecks(receipt).length
   if (pendingCloud) report('pending', quantity(pendingCloud, 'source cloud check'))
-  if (!done && !receipt.superseded.length && !receipt.remote.length && !receipt.remotePending && !pendingCloud && !receipt.held?.length && !receipt.failed.some(row => row.blockedByLocal?.length)) {
+  if (!done && !unwound.length && !receipt.superseded.length && !receipt.remote.length && !receipt.remotePending && !pendingCloud && !receipt.held?.length && !receipt.failed.some(row => row.blockedByLocal?.length)) {
     await rm(file, { force: true })
-    return receipt.failed.length ? { file: null, receipt, summary: receiptSummary(receipt), checks: [], problems, ok: false, validationOnly: true } : null
+    return receipt.failed.length ? { file: null, receipt, summary: receiptSummary(receipt), checks: [], problems, ok: receiptOkay(receipt), validationOnly: true } : null
   }
   await save()
   if (receipt.sessions.length) {
@@ -3944,10 +4475,10 @@ async function transferRecords(inv, to, paths, report, context = {}) {
     ].filter(Boolean).join(' | '))
     report('verify', [...lines, `${Math.round((Date.now() - started) / 1000)}s`].join(' | '))
   }
-  if (retired) report('retired', `${count(retired)} source records → quarantine | transcripts untouched`)
+  if (retired) report('retired', `${count(retired)} source records → quarantine | chat messages unchanged`)
   const resultOkay = receiptOkay(receipt)
   const newerCloud = receipt.cloudChecks.reduce((total, check) => total + (check.later?.length ?? 0), 0)
-  return { file, receipt, summary: receiptSummary(receipt), checks: lines, problems: receipt.verification.problems, ok: resultOkay, complete: pendingCloud === 0 && !receipt.held.length, added: receipt.sessions.length - previousCount, rescuedTitles: rescued.rows.map(row => row.title), targetChanged: receipt.sessions.length > previousCount || receipt.superseded.slice(previousSuperseded).some((row) => !row.source), held: receipt.held, pendingCloud, pendingLabels: cloudCheckLabels(receipt), newerCloud, cloudChecked: inv.cloud?.checked ? 1 : 0 }
+  return { file, receipt, unwound, summary: receiptSummary(receipt), checks: lines, problems: receipt.verification.problems, ok: resultOkay, complete: pendingCloud === 0 && !receipt.held.length && !receipt.localStopped, added: receipt.sessions.length - previousCount, targetChanged: receipt.sessions.length > previousCount || receipt.superseded.slice(previousSuperseded).some((row) => !row.source), held: receipt.held, pendingCloud, pendingLabels: cloudCheckLabels(receipt), newerCloud, cloudChecked: inv.cloud?.checked ? 1 : 0 }
 }
 
 export function finishPending(paths, options = {}) {
@@ -3969,26 +4500,33 @@ export function finishPending(paths, options = {}) {
     const outstanding = openCloudChecks(receipt)
     if (!outstanding.length) {
       if (latest.projected) await saveJson(file, receipt)
-      const ok = finishOkay(receipt), complete = !receipt.held?.length && !legacyLocalFailures(receipt).length
+      const ok = finishOkay(receipt), complete = !receipt.held?.length && (!receipt.localStopped || Boolean(receipt.localCancelledAt))
       const nothing = ok && complete
       return { nothing, receipt, file, summary: receiptSummary(receipt), ok, complete, pendingCloud: 0, failed: (receipt.failed ?? []).filter(row => row.cloudAccount ? actionableCloudFailure(receipt, row) : nothing),
         notMoved: nothing ? [] : (receipt.failed ?? []).filter(row => !row.cloudAccount), problems: receipt.verification?.problems ?? [],
         reason: receipt.verification?.ok === false && !receipt.verification.problems?.length ? 'The previous move failed verification' : undefined }
     }
-    const active = await cloudIdentity(paths, options), now = Date.now()
+    const active = await cloudIdentity(paths, options), now = Date.now(), memory = selectedMemory(options)
     const table = options.automatic ? options.processes ?? processTable(paths.claudeApp) : []
     const eligible = outstanding.filter(source => sameLogin(source, active) && cloudScope(options.cloud, source))
     const check = eligible.filter(source => !options.automatic ||
       (typeof options.automatic !== 'object' || sameAccount(source, options.automatic)) &&
-      (now - cloudAttemptAt(receipt, source) >= 60_000 || cloudAttemptAt(receipt, source) > now) &&
-      !canRestartWaiting({ cloudChecks: [source] }, table)).sort((a, b) => cloudAttemptAt(receipt, a) - cloudAttemptAt(receipt, b))[0]
+      cloudRetryAt(receipt, source, active, now, memory) !== null && now >= cloudRetryAt(receipt, source, active, now, memory) &&
+      (!canRestartWaiting({ cloudChecks: [source] }, table) || budgetRetryRows(source, memory).length)).sort((a, b) => cloudAttemptAt(receipt, a) - cloudAttemptAt(receipt, b))[0]
     if (!check) {
       if (options.automatic || eligible.length || outstanding.some(source => sameLogin(source, active))) return { pending: true, ok: true, complete: false }
       throw new Error(`sign Claude Desktop into ${[...new Set(outstanding.map(loginLabel))].join(' or ')}`)
     }
     const report = (stage, text, extra = {}) => options.report?.(stage, text, { ...sourceProgress(check), ...extra })
+    const retryRows = options.automatic ? budgetRetryRows(check, memory) : []
+    const budgetRetry = retryRows.length ? [...new Set(retryRows.map(row => remoteId(row.id)).filter(Boolean))] : null
+    const serial = Boolean(budgetRetry)
+    const kept = keptCopy(receipt)
+    const preserved = new Set(receipt.failed.filter(row => cloudTagged(row, check) && (kept(row) || options.automatic && limitedFailure(check, row, memory))))
+    if (active.at && check.loginAt !== active.at) check.authRetries = 0
+    check.loginAt = active.at ?? null
     receipt.cloudAttempts = { ...receipt.cloudAttempts, [`${check.account}/${check.org}`]: now }
-    clearCloudAttempt(receipt, check)
+    clearCloudAttempt(receipt, check, row => preserved.has(row))
     await saveJson(file, receipt)
     let cloud, to, inv
     try {
@@ -4004,11 +4542,11 @@ export function finishPending(paths, options = {}) {
       for (const row of links) {
         cloudBridgeIds.set(row.targetId, [...new Set([...(cloudBridgeIds.get(row.targetId) ?? []), ...row.bridgeIds])])
       }
-      const cloudExcludedIds = new Set(receipt.failed.filter(row => cloudTagged(row, cloud) && row.blockedByLocal?.length).map(row => remoteId(row.id)))
-      inv = await inventory([cloudSource], to, paths, report, { cloud, cloudRequested: true, cloudTargetOnly: true, cloudCutoff: receipt.startedAt, cloudBridgeIds, cloudSessionIds: check.sessionIds ? new Set(check.sessionIds) : null, cloudExcludedIds, writeCache: true, automatic: Boolean(options.automatic), artifactLimit: options.artifactLimit, processes: options.processes })
+      const cloudExcludedIds = new Set(receipt.failed.filter(row => cloudTagged(row, cloud) && (row.blockedByLocal?.length || preserved.has(row))).map(row => remoteId(row.id)).filter(Boolean))
+      inv = await inventory([cloudSource], to, paths, report, { cloud, memory, serial, budgetRetry, cloudRequested: true, cloudTargetOnly: true, cloudCutoff: receipt.startedAt, cloudBridgeIds, cloudSessionIds: check.sessionIds ? new Set(check.sessionIds) : null, cloudExcludedIds, writeCache: true, automatic: Boolean(options.automatic), artifactLimit: options.artifactLimit, processes: options.processes })
     } catch (error) {
-      addCloudFailure(receipt, check, { id: null, title: check.label, error: error.message, code: error.code })
-      finishCloudAttempt(receipt, check)
+      addCloudFailure(receipt, check, { id: error.budgetWork?.id ?? null, title: check.label, error: error.message, code: memoryErrorCode(error) })
+      finishCloudAttempt(receipt, check, [], error.budgetWork?.waiting ?? [], { memory, isolatedId: error.budgetWork?.id ?? (budgetRetry ? null : undefined) })
       await saveJson(file, receipt)
       const failed = receipt.failed.filter(failure => actionableCloudFailure(receipt, failure))
       return { file, receipt, summary: receiptSummary(receipt), ok: false, complete: false, pendingCloud: openCloudChecks(receipt).length, pendingLabels: cloudCheckLabels(receipt), failed }
@@ -4017,14 +4555,8 @@ export function finishPending(paths, options = {}) {
     if (inv.cloud?.later.length) report('later', inv.cloud.later.map((row) => row.title).join('\n'))
     const save = () => saveJson(file, receipt)
     const beforeRemote = receipt.remote.length
-    const rescued = await rescueCloud(inv, receipt, to, paths, save, report)
-    const verification = await verify(rescued.rows, report)
-    receipt.verification ??= { ok: true, problems: [] }
-    receipt.verification.ok = receipt.verification.ok && verification.ok
-    receipt.verification.problems = [...(receipt.verification.problems ?? []), ...verification.problems.map((problem) => taggedCloudFailure(inv.cloud, problem))]
-    await save()
     await archiveCloud(inv, receipt, save, report)
-    finishCloudAttempt(receipt, cloud, inv.cloud.later, inv.cloud.waiting)
+    finishCloudAttempt(receipt, cloud, inv.cloud.later, inv.cloud.waiting, { memory, isolatedId: inv.cloud.isolatedId })
     await projectLocalFailures(receipt, paths)
     await save()
     const completedRemote = receipt.remote.slice(beforeRemote)
@@ -4036,73 +4568,19 @@ export function finishPending(paths, options = {}) {
       receipt,
       summary: receiptSummary(receipt),
       ok,
-      complete: pendingCloud === 0 && !receipt.held?.length && !legacyLocalFailures(receipt).length,
+      complete: pendingCloud === 0 && !receipt.held?.length && (!receipt.localStopped || Boolean(receipt.localCancelledAt)),
       pendingCloud,
       pendingLabels: cloudCheckLabels(receipt),
-      rescued: rescued.rows.length,
-      rescuedTitles: rescued.rows.map(row => row.title),
       cloudArchived: completedRemote.length,
       cloudChecked: 1,
       checkedAccount: accountRef(check),
       newerCloud: inv.cloud.later.length,
       failed,
       notMoved: receipt.failed.filter(failure => !failure.cloudAccount),
-      problems: receipt.verification.problems,
-      reason: receipt.verification.ok === false && !receipt.verification.problems.length ? 'The previous move failed verification' : undefined,
-      checks: verification.lines,
-      restart: rescued.rows.length > 0 || completedRemote.length > 0
+      problems: receipt.verification?.problems ?? [],
+      reason: receipt.verification?.ok === false && !receipt.verification.problems?.length ? 'The previous move failed verification' : undefined,
+      restart: completedRemote.length > 0
     }
-  })
-}
-
-export function resumeLast(paths, options = {}) {
-  return locked(paths, async () => {
-    const latest = await latestReceipt(paths)
-    if (!latest || latest.corrupt) throw new Error('The previous move receipt is unavailable')
-    if (options.receiptFile && latest.file !== options.receiptFile) throw new Error('The previous move changed before resuming')
-    const { receipt, file } = latest
-    if (await recoveryPending(paths)) throw new Error('Recover the interrupted move before resuming')
-    if (receipt.localCancelledAt && !options.includeCancelled) return latest
-    const all = await accounts(paths), table = options.processes ?? processTable(paths.claudeApp)
-    const failures = (receipt.failed ?? []).filter(row => row.error === WORKER_OWNS && UUID.test(row.id ?? ''))
-    const held = [...(receipt.held ?? [])], converted = new Set()
-    for (const failure of failures) {
-      let matches = all.filter(account => receipt.fromAccounts.some(ref => sameAccount(account, ref)))
-        .flatMap(account => account.sessions.filter(row => row.id === failure.id).map(row => ({ ...row, account })))
-      if (failure.sources?.length) matches = matches.filter(row => failure.sources.some(source => sameAccount(source, row.account) && source.sessionId === row.record.sessionId))
-      if (matches.length !== 1) throw new Error(`Cannot identify the original source for ${failure.title || failure.id}`)
-      const row = matches[0]
-      if (!held.some(item => item.record === row.file)) held.push({ id: row.id, record: row.file, recordId: row.record.sessionId, title: row.title,
-        account: row.account.account, org: row.account.org, cwd: row.cwd,
-        sources: [{ id: row.id, file: row.file, account: row.account.account, org: row.account.org }],
-        workers: table.filter(worker => worker.worker && worker.desktopPid && processOwns(worker, row)).map(({ pid, started, desktopPid }) => ({ pid, started, desktopPid })) })
-      converted.add(failure)
-    }
-    let changed = converted.size > 0
-    for (const check of receipt.cloudChecks ?? []) {
-      if (['complete', 'blocked-local'].includes(check.status) || check.status === 'cancelled' && !options.includeCancelled) continue
-      const busy = (check.failures ?? []).filter(row => /not proven disconnected and idle/.test(row.error))
-      if (!busy.length && check.status !== 'cancelled') continue
-      if (check.status === 'cancelled') {
-        const ids = (check.failures ?? []).map(row => remoteId(row.id)).filter(Boolean)
-        if (ids.length) check.sessionIds = ids
-      }
-      check.waiting = []
-      check.status = 'pending'
-      receipt.failed = receipt.failed.filter(row => row.blockedByLocal?.length || !(cloudTagged(row, check) && busy.some(item => item.id === row.id)))
-      delete check.cancelledAt
-      delete check.failures
-      changed = true
-    }
-    if (changed) {
-      receipt.held = held
-      receipt.failed = receipt.failed.filter(row => !converted.has(row))
-      delete receipt.localCancelledAt
-      delete receipt.automaticCloudAttempt
-      delete receipt.cloudAttempts
-      await saveJson(file, receipt)
-    }
-    return latest
   })
 }
 
@@ -4116,8 +4594,8 @@ export function keepLocal(paths, options = {}) {
     const available = openCloudChecks(receipt)
     const checks = options.checks?.length ? available.filter(check => options.checks.includes(cloudCancelToken(file, check))) : available
     if (options.checks?.length && checks.length !== new Set(options.checks).size) return { refused: [], code: 'PENDING_CHANGED', reason: 'The pending source checks changed. Review them again.' }
-    const heldCancelled = options.checks?.length ? 0 : heldCount(receipt.held) + legacyLocalFailures(receipt).length
-    if (!checks.length && !heldCancelled) return { nothing: true, file, receipt }
+    const heldCancelled = options.checks?.length ? 0 : heldCount(receipt.held)
+    if (!checks.length && !heldCancelled && !receipt.localStopped) return { nothing: true, file, receipt }
     const unsafe = (receipt.verification?.problems ?? []).filter((problem) => checks.some((check) => cloudTagged(problem, check)))
     const refused = unsafe.map(problemText)
     const liveWorkers = workers()
@@ -4152,9 +4630,7 @@ export function keepLocal(paths, options = {}) {
       receipt.held = []
       receipt.localCancelledAt = new Date().toISOString()
     }
-    const blockedKeys = new Set(receipt.failed.flatMap(row => row.blockedByLocal ?? []))
-    receipt.failed = (receipt.failed ?? []).filter(row => options.checks?.length || row.error !== WORKER_OWNS || row.cloudAccount || row.sources?.some(source => blockedKeys.has(localFailureKey(source))))
-      .filter((failure) => failure.blockedByLocal?.length || !checks.some((check) => cloudTagged(failure, check)))
+    receipt.failed = (receipt.failed ?? []).filter((failure) => failure.blockedByLocal?.length || !checks.some((check) => cloudTagged(failure, check)))
     if (!openCloudChecks(receipt).length) receipt.cloudError = null
     await saveJson(file, receipt)
     return { file, receipt, summary: receiptSummary(receipt), cancelled: checks.length, heldCancelled, labels: checks.map((check) => check.label), ok: finishOkay(receipt), complete: !openCloudChecks(receipt).length && !receipt.held?.length,
@@ -4167,28 +4643,10 @@ export const move = (inv, to, paths, report = () => {}) => locked(paths, async (
   return reconciled ? { reconciled, recoveryRequired: true, ok: false } : transfer(inv, to, paths, report)
 })
 
-function restartCapacity(inv, plan, preparationMs, availableMs, sample = null) {
-  const held = new Set(plan.held.flatMap(row => row.sources.map(source => source.file)))
-  const rows = inv.sources.filter(row => held.has(row.file))
-  const recordBytes = rows.reduce((sum, row) => sum + Buffer.byteLength(JSON.stringify(row.record)), 0)
-  const transferMs = sample?.records ? rows.length ? sample.elapsedMs * Math.max(1, rows.length / sample.records, recordBytes / Math.max(1, sample.recordBytes)) : 0 : null
-  const estimatedMs = transferMs === null || preparationMs === null ? null : Math.ceil(preparationMs + transferMs)
-  const fits = (preparationMs ?? 0) + (transferMs ?? 0) >= availableMs ? false : estimatedMs === null ? null : true
-  return { records: rows.length, recordBytes, preparationMs: preparationMs === null ? null : Math.ceil(preparationMs), sample, estimatedMs,
-    availableMs: Math.max(0, Math.floor(availableMs)), fits, code: fits === false ? 'RESTART_CAPACITY' : null }
-}
-
 export function executeMove(from, to, paths, options = {}) {
   options = { ...options, cloudRequested: options.cloudRequested === true || Boolean(options.cloud) }
   const report = options.report ?? (() => {})
-  const now = options.io?.now ?? (() => performance.now())
   const approving = options.approve != null
-  const approvedAt = approving ? options.approvalStartedAt ?? now() : null
-  const preQuitCheck = () => {
-    if (approving && now() - approvedAt >= (options.io?.budget ?? RESTART_BUDGET) - (options.io?.reserve ?? REOPEN_RESERVE)) {
-      throw Object.assign(new Error('The restart budget was reached before shutdown. Claude was left running.'), { code: 'RESTART_CAPACITY' })
-    }
-  }
   return locked(paths, async () => {
     const inspect = () => options.io?.inspect?.() ?? options.processes ?? processTable(paths.claudeApp)
     const kind = options.recover ? 'recover' : options.undo ? 'undo' : from ? 'move' : options.finish ? 'finish' : 'refresh'
@@ -4221,14 +4679,12 @@ export function executeMove(from, to, paths, options = {}) {
     if (drift.changed.length) report('changed', `${quantity(drift.changed.length, 'moved session')} now has different metadata. Evidence saved with the receipt.`)
     if (options.finish && deferred?.file !== options.receiptFile) return { ok: false, reason: 'The pending move changed before its restart' }
     let chosen = saved?.selection ?? selection
-    const requestedAt = saved?.requestedAt ?? existing?.receipt.startedAt ?? options.requestedAt ?? new Date().toISOString()
-    const refuseExpired = (error, file = null, receipt = null) => {
-      if (error.code !== 'RESTART_CAPACITY') throw error
-      const recoveryRequired = Boolean(receipt && needsRecovery(receipt))
-      return { ok: false, code: error.code, reason: error.message, file, receipt,
-        capacity: { ...saved?.capacity, availableMs: 0, fits: false, code: error.code },
-        ...(recoveryRequired ? { recoveryRequired, reconciled: { title: 'Interrupted move', error: error.message } } : {}) }
+    const sessionFiles = new Set(receiptSummary(existing?.receipt ?? {}).notMoved.map(row => row.file).filter(Boolean))
+    const sessionProgress = receipt => {
+      const retired = retiredFiles(receipt ?? {})
+      report('sessions', 'Remaining sessions', { live: true, sessionTotal: sessionFiles.size, remainingCount: [...sessionFiles].filter(file => !retired.has(file)).length })
     }
+    const requestedAt = saved?.requestedAt ?? existing?.receipt.startedAt ?? options.requestedAt ?? new Date().toISOString()
     const prepareReport = (stage, text, extra = {}) => report(stage, text, extra.live ? { ...extra, preparatory: true } : extra)
     const replan = async (cloud = null, check = () => {}, preparatory = false) => {
       check()
@@ -4243,28 +4699,25 @@ export function executeMove(from, to, paths, options = {}) {
       const target = latest.find((account) => sameAccount(account, chosen.to))
       if (!target) throw new Error('Destination account is no longer available')
       const inv = await inventory(sources, target, paths, preparatory ? prepareReport : report, { cloud, cloudRequested: options.cloudRequested, cloudError: options.cloudError, requestedAt, writeCache: true, processes: inspect(), inspect, check })
+      for (const file of [...inv.sources.map(row => row.file), ...receiptSummary({ failed: inventoryFailures(inv) }).notMoved.map(row => row.file)]) sessionFiles.add(file)
+      sessionProgress(existing?.receipt)
       return { inv, target }
     }
-    const preparationStarted = now()
     const initialCloud = saved || existing ? null : options.cloud
-    let initial
-    try { initial = chosen ? await replan(initialCloud, preQuitCheck, approving) : null }
-    catch (error) { return refuseExpired(error, existing?.file, existing?.receipt) }
-    const preparationMs = initial && !initialCloud && !initial.inv.cacheStats.historyMisses && !initial.inv.cacheStats.manifestMisses ? now() - preparationStarted : null
+    const initial = chosen ? await replan(initialCloud, undefined, approving) : null
     if (options.finish && !canRestartWaiting({ cloudChecks: deferred.receipt.cloudChecks.filter(check => sameAccount(check, saved?.finishAccount ?? options.finishAccount)) }, inspect())) return { nothing: true, ok: true }
     const plan = saved ?? await restartPlan(initial?.inv ?? null, paths, inspect())
     if (plan && options.background) return { pendingLocal: true, ok: true }
     if (plan && !options.moveOnly) {
       if (!saved || saved.fingerprint !== plan.fingerprint) {
         const active = options.cloud ?? await signedIn(paths)
-        const proposal = { version: 1, ...plan, kind, resume: Boolean(existing), receiptFile, finishAccount: options.finishAccount ?? null, selection: chosen, requestedAt, createdAt: new Date().toISOString(), nonce: randomUUID(),
+        const proposal = { version: 1, ...plan, kind, resume: Boolean(existing), receiptFile, finishAccount: options.finishAccount ?? null, selection: chosen, remainingCount: chosen ? sessionFiles.size : null, requestedAt, createdAt: new Date().toISOString(), nonce: randomUUID(),
           deferredCloudSources: options.cloudRequested ? chosen?.from.filter((source) => (!active.account || source.account === active.account) && (!active.org || source.org === active.org)).map(accountRef) ?? [] : [] }
-        if (initial) proposal.capacity = restartCapacity(initial.inv, plan, preparationMs, (options.io?.budget ?? RESTART_BUDGET) - (options.io?.reserve ?? REOPEN_RESERVE))
         proposal.token = sha(stable(proposal))
         await saveJson(planFile, proposal)
-        return { plan: proposal, ok: proposal.capacity?.fits !== false, code: proposal.capacity?.code ?? undefined }
+        return { plan: proposal, ok: true }
       }
-      let prepared = null, sample = null, pendingPlan = plan
+      let prepared = null, pendingPlan = plan
       if (initial) {
         const live = inspect(), desktop = appProcess(paths, live)
         if (!desktop || restartFingerprint(desktop, live) !== plan.fingerprint) return { ok: false, code: 'RESTART_PLAN_CHANGED', reason: 'Open Claude sessions changed. Review the restart plan again.' }
@@ -4277,26 +4730,16 @@ export function executeMove(from, to, paths, options = {}) {
         const regular = { ...initial.inv, held, cloud: { checked: false, matches: [], blocked: [], waiting: [], later: [] },
           move: initial.inv.move.filter(row => !(row.members ?? [row]).some(source => heldFiles.has(source.file))) }
         if (regular.move.length || regular.there.length) {
-          const began = now()
           const at = existing?.receipt.at ?? stamp(), file = existing?.file ?? path.join(paths.state, `${at}.json`)
-          try { prepared = await transfer(regular, initial.target, paths, prepareReport, { existing, at, check: preQuitCheck }) }
-          catch (error) {
-            if (error.code !== 'RESTART_CAPACITY') throw error
-            const receipt = await readReceipt(file).catch(error => { if (error.code === 'ENOENT') return null; throw error })
-            return refuseExpired(error, receipt ? file : null, receipt)
-          }
+          prepared = await transfer(regular, initial.target, paths, prepareReport, { existing, at, sessionProgress })
           if (prepared?.recoveryRequired || prepared?.deferred || prepared?.receipt && needsRecovery(prepared.receipt)) return prepared
           if (prepared?.file) {
-            sample = { elapsedMs: now() - began, records: regular.move.length, recordBytes: regular.move.reduce((sum, row) => sum + Buffer.byteLength(JSON.stringify(row.record)), 0) }
             existing = { file: prepared.file, receipt: prepared.receipt }
-            const retired = new Set(prepared.receipt.superseded.filter(row => row.source).flatMap(row => row.moved.map(([file]) => file)))
+            const retired = retiredFiles(prepared.receipt)
             chosen = { ...chosen, from: chosen.from.map(source => ({ ...source, files: source.files.filter(file => !retired.has(file)) })) }
           }
         }
       }
-      const budget = (options.io?.budget ?? RESTART_BUDGET) - (now() - approvedAt)
-      const capacity = plan.capacity?.fits === false ? plan.capacity : initial ? restartCapacity(initial.inv, pendingPlan, preparationMs, budget - (options.io?.reserve ?? REOPEN_RESERVE), sample) : null
-      if (budget <= (options.io?.reserve ?? REOPEN_RESERVE) || capacity?.fits === false) return { ...prepared, ok: false, capacity, code: 'RESTART_CAPACITY', reason: 'The remaining move is not expected to fit this restart budget. Claude was left running.' }
       const restarted = await withDesktopRestart({ ...pendingPlan, receiptFile: existing?.file ?? plan.receiptFile }, paths, async (context) => {
         await unlink(planFile)
         if (options.recover) {
@@ -4314,11 +4757,11 @@ export function executeMove(from, to, paths, options = {}) {
         inv.held = pendingPlan.held.filter(row => row.sources.some(source => !ready.has(source.file)))
         inv.deferredCloudSources = saved.deferredCloudSources
         options.summary?.(inv)
-        const result = await transfer(inv, target, paths, report, { ...context, existing, refreshCloudChecks: prepared && !options.resume })
+        const result = await transfer(inv, target, paths, report, { ...context, existing, sessionProgress, refreshCloudChecks: prepared && !options.resume })
         return prepared && result ? { ...result, added: (prepared.added ?? 0) + (result.added ?? 0), targetChanged: prepared.targetChanged || result.targetChanged } : result
-      }, report, { ...options.io, budget })
-      return { ...(restarted.result ?? prepared ?? {}), capacity, ok: restarted.ok && restarted.result?.ok !== false,
-        restartOutcome: restarted.restart, restarted: restarted.restart.outcome === 'reopened', code: restarted.code, reason: restarted.error }
+      }, report, options.io)
+      return { ...(restarted.result ?? prepared ?? {}), ok: restarted.ok && restarted.result?.ok !== false,
+        restartOutcome: restarted.restart, restarted: restarted.restart.outcome === 'reopened', code: restarted.code === 'WORK_REFUSED' ? restarted.result?.code ?? restarted.code : restarted.code, reason: restarted.error ?? restarted.result?.reason }
     }
     if (!chosen && options.recover) return { reconciled: await reconcileFiles(paths, { ...options, inspect }), recoveryRequired: true, ok: false }
     if (!chosen && options.undo) return undoFiles(paths, { ...options, inspect })
@@ -4330,7 +4773,7 @@ export function executeMove(from, to, paths, options = {}) {
     const heldFiles = new Set(inv.held.flatMap((row) => row.sources.map((source) => source.file)))
     inv.move = inv.move.filter((row) => !(row.members ?? [row]).some((source) => heldFiles.has(source.file)))
     options.summary?.(inv)
-    const result = await transfer(inv, target, paths, report, { existing })
+    const result = await transfer(inv, target, paths, report, { existing, sessionProgress })
     return result ?? { nothing: true, ok: true }
   })
 }
@@ -4371,7 +4814,7 @@ async function completeActiveCloud(result, paths, options = {}) {
     if (!openCloudChecks(result.receipt).some(check => sameLogin(check, active) && cloudScope(options.cloud, check))) return result
     const finished = await finishPending(paths, { ...options, active, receiptFile: result.file })
     return { ...result, ...finished, restarted: result.restarted, restartOutcome: result.restartOutcome,
-      added: (result.added ?? 0) + (finished.rescued ?? 0), rescuedTitles: [...(result.rescuedTitles ?? []), ...(finished.rescuedTitles ?? [])], targetChanged: result.targetChanged || finished.restart, reason: finished.reason }
+      added: result.added ?? 0, targetChanged: result.targetChanged || finished.restart, reason: finished.reason }
   } catch (error) {
     return { ...result, ok: false, complete: false, code: error.code, reason: error.message }
   }
@@ -4382,6 +4825,8 @@ export async function finishWorkflow(paths, options = {}) {
   if (approving && (typeof options.approve !== 'string' || !/^[a-f0-9]{64}$/.test(options.approve))) return { ok: false, code: 'RESTART_APPROVAL_CHANGED', reason: 'Restart approval is missing or does not match the saved plan' }
   const recovery = await recoveryPending(paths)
   if (recovery) {
+    if (options.background && recovery.receipt?.localRecovery?.blocked) return { ...recovery, summary: receiptSummary(recovery.receipt), code: 'LOCAL_RECOVERY_BLOCKED', recoveryRequired: true, ok: false,
+      reconciled: { title: 'Move recovery blocked', error: recovery.receipt.localRecovery.blocked } }
     const taskTransfers = recovery.receipt ? recoveryFamilies(recovery.receipt) : []
     if (!options.background && taskTransfers.length && !recovery.receipt.remotePending && !recovery.receipt.remoteUndoing?.length &&
       (approving || await schedulerBusy(paths, taskTransfers.flatMap(row => [row.from, row.to]), options.io?.inspect?.() ?? options.processes))) {
@@ -4390,10 +4835,10 @@ export async function finishWorkflow(paths, options = {}) {
     return finishPending(paths, options)
   }
   if (!(await latestReceipt(paths))) return { nothing: true, ok: true }
-  await resumeLast(paths, { processes: options.processes, receiptFile: options.receiptFile })
   const deferred = await deferredWorkflow(paths)
   if (deferred?.mode === 'local') return completeActiveCloud(await finishHeld(paths, options), paths, options)
   if (deferred?.mode === 'undo') return finishPending(paths, options)
+  if (deferred?.mode === 'partial') return { ...deferred, summary: receiptSummary(deferred.receipt), ok: false, complete: false }
   if (approving) {
     if (!deferred || deferred.mode !== 'cloud') return { ok: false, reason: 'The pending move changed before its restart' }
     const restarted = await executeMove(null, null, paths, { ...options, finish: true, receiptFile: deferred.file })
@@ -4411,7 +4856,6 @@ export async function finishWorkflow(paths, options = {}) {
   return result
 }
 
-const DURABLE_RECORD_KEYS = ['title', 'isArchived', 'isStarred']
 const observedRecord = (record) => Object.fromEntries(DURABLE_RECORD_KEYS.map((key) => [key, record?.[key]]))
 
 async function inspectPlaced(paths) {
@@ -4505,6 +4949,7 @@ async function undoFiles(paths, options = {}) {
   if (kept.length) return { receipt, changed: kept }
   const root = path.join(paths.state, 'quarantine')
   const blocked = [...await restoreProblems(receipt.superseded ?? [], root),
+    ...await bridgeProblems(receipt.sessions, true),
     ...await taskTransferProblems(receipt.taskTransfers, paths, inspect) ]
   const schedulerHeld = blocked.length > 0 && blocked.every(problem => problem === SCHEDULER_OWNS) && !options.check
   if (schedulerHeld && !receipt.remote?.length) return { restartNeeded: true, file, receipt }
@@ -4602,7 +5047,7 @@ function reporter(json) {
   let lastLive = 0
   return (stage, text, extra = {}) => {
     const now = Date.now()
-    const edge = extra.completed === 0 || extra.completed === extra.total
+    const edge = stage === 'sessions' || extra.completed === 0 || extra.completed === extra.total
     if (extra.live && !edge && now - lastLive < 100) return
     if (extra.live) lastLive = now
     const fields = {
@@ -4613,6 +5058,8 @@ function reporter(json) {
       ...(typeof extra.activity === 'string' ? { activity: extra.activity } : {}),
       ...(typeof extra.sourceId === 'string' ? { sourceId: extra.sourceId } : {}),
       ...(typeof extra.sourceLabel === 'string' ? { sourceLabel: extra.sourceLabel } : {}),
+      ...(Number.isSafeInteger(extra.sessionTotal) && extra.sessionTotal >= 0 && Number.isSafeInteger(extra.remainingCount) && extra.remainingCount >= 0 && extra.remainingCount <= extra.sessionTotal
+        ? { sessionTotal: extra.sessionTotal, remainingCount: extra.remainingCount } : {}),
       ...(Number.isInteger(extra.moved) ? { moved: extra.moved } : {}),
       ...(Number.isInteger(extra.completed) ? { completed: extra.completed } : {}),
       ...(Number.isInteger(extra.total) ? { total: extra.total } : {})
@@ -4678,20 +5125,19 @@ async function menubar(paths, remove, snapshot) {
     }
     return `snapshot written | ${output}`
   }
-  const key = sha((await readFile(source, 'utf8')) + (await readJson(path.join(HERE, 'package.json'))).version)
+  const key = sha((await readFile(source, 'utf8')) + VERSION)
   const built = path.join(app, 'Contents/Resources/build.sha256')
   if ((await readFile(built, 'utf8').catch(() => '')) !== key) {
     const fresh = `${app}.building`
     await rm(fresh, { recursive: true, force: true })
     await mkdir(path.join(fresh, 'Contents/MacOS'), { recursive: true })
     await mkdir(path.join(fresh, 'Contents/Resources'), { recursive: true })
-    const { version } = await readJson(path.join(HERE, 'package.json'))
     const info = {
       CFBundleIdentifier: LABEL,
       CFBundleName: 'Claude Transplant',
       CFBundleExecutable: 'Claude Transplant',
       CFBundlePackageType: 'APPL',
-      CFBundleShortVersionString: version,
+      CFBundleShortVersionString: VERSION,
       LSMinimumSystemVersion: '13.0',
       LSUIElement: true,
       NSHighResolutionCapable: true
@@ -4705,7 +5151,8 @@ async function menubar(paths, remove, snapshot) {
   }
   const script = path.join(app, 'Contents/Resources/transplant.js')
   await copyFile(path.join(HERE, 'transplant.js'), script)
-  const config = jsonText({ node: process.execPath, script })
+  await writeFile(path.join(app, 'Contents/Resources/package.json'), jsonText({ type: 'module', version: VERSION }))
+  const config = jsonText({ node: process.execPath, script, nodeArgs: [`--max-old-space-size=${menubarHeapMiB()}`] })
   await writeFile(path.join(paths.state, 'menubar.json'), config)
   await writeFile(path.join(app, 'Contents/Resources/menubar.json'), config)
   stop()
@@ -4752,40 +5199,27 @@ function parse(argv) {
 }
 
 async function main(argv) {
-  const began = performance.now()
   const requestedAt = new Date().toISOString()
   const args = parse(argv)
   if (args.help) return process.stdout.write(HELP)
-  if (args.version) return process.stdout.write(`${(await readJson(path.join(HERE, 'package.json'))).version}\n`)
+  if (args.version) return process.stdout.write(`${VERSION}\n`)
   if (Number(process.versions.node.split('.')[0]) < 22) throw new Error('Node 22 or newer is required')
   const paths = layout()
   const out = process.stdout
   const emit = (o) => out.write(`${JSON.stringify(o)}\n`)
-  const showCapacity = result => {
-    process.exitCode = 1
-    const receipt = result.receipt, recoveryRequired = Boolean(result.recoveryRequired || receipt && needsRecovery(receipt))
-    const moved = recoveryRequired ? receipt?.appendCheckpoint?.sessions ?? 0 : receipt?.sessions.length ?? 0
-    return args.json ? emit({ done: true, ok: false, complete: false, code: result.code, capacity: result.capacity, retryable: false,
-      receipt: result.file, moved, summary: receipt ? { ...receiptSummary(receipt), moved } : undefined, recoveryRequired,
-      heldCount: heldCount(receipt?.held), waiting: receipt ? waitingSessions(receipt) : [], pendingCloud: receipt ? openCloudChecks(receipt).length : 0,
-      sourceLabels: receipt?.fromAccounts.map(source => source.label), reason: result.reason }) : out.write(`${moved ? `${quantity(moved, 'session moved', 'sessions moved')}. ` : ''}${result.reason}\n`)
-  }
   const showPlan = async (plan) => {
     const prior = plan.receiptFile ? await readReceipt(plan.receiptFile).catch(() => null) : null
-    if (plan.capacity?.fits === false) process.exitCode = 1
-    if (args.json) return emit({ plan: true, ...plan, ...(plan.capacity?.fits === false ? { ok: false, code: 'RESTART_CAPACITY' } : {}), heldCount: heldCount(plan.held), remainingCount: plan.selection?.from.reduce((sum, source) => sum + source.files.length, 0) ?? null,
+    if (args.json) return emit({ plan: true, ...plan, heldCount: heldCount(plan.held), remainingCount: plan.remainingCount ?? plan.selection?.from.reduce((sum, source) => sum + source.files.length, 0) ?? null,
       moved: prior?.sessions.length ?? 0, undoRecovery: Boolean(prior?.undoing), sourceLabels: plan.selection?.from.map(source => source.label) ?? prior?.fromAccounts?.map(source => source.label) ?? [] })
-    if (plan.capacity?.fits === false) return out.write('  capacity    This move is not expected to fit the restart budget. Claude will stay running.\n')
     const selection = plan.kind === 'undo' ? 'undo' : plan.kind === 'recover' ? 'finish' : plan.resume ? 'finish' : plan.selection ? `${plan.selection.from.map((a) => `--from "${a.account} ${a.org}"`).join(' ')} --to "${plan.selection.to.account} ${plan.selection.to.org}"` : 'restart'
     out.write(`  restart     Claude Desktop must close before this operation\n  affected    ${[...new Set(plan.affected.map((row) => row.title))].join(', ') || 'no Code workers'}\n  approve     claude-transplant ${selection} --restart-approved ${plan.token}${args.cloud ? ' --cloud' : ''}\n`)
   }
   const showMove = async (result) => {
     const report = reporter(args.json)
     if (result?.plan) return showPlan(result.plan)
-    if (result?.code === 'RESTART_CAPACITY') return showCapacity(result)
     if (result?.reason && !result.receipt) {
       process.exitCode = 1
-      return args.json ? emit({ done: true, ok: false, code: result.code, retryable: retryableCode(result.code), reason: result.reason, note: result.reason, restartOutcome: result.restartOutcome, capacity: result.capacity }) : out.write(`${result.reason}\n`)
+      return args.json ? emit({ done: true, ok: false, code: result.code, retryable: retryableCode(result.code), reason: result.reason, note: result.reason, restartOutcome: result.restartOutcome }) : out.write(`${result.reason}\n`)
     }
     if (result?.deferred) {
       const labels = result.deferred.sources.map((source) => source.label)
@@ -4798,7 +5232,7 @@ async function main(argv) {
       process.exitCode = 1
       report('reconciled', `${result.reconciled.title} | ${result.reconciled.error}`)
       return args.json
-        ? emit({ done: true, ok: false, code: result.code, recoveryRequired: true, reconciled: result.reconciled })
+        ? emit({ done: true, ok: false, code: result.code, recoveryRequired: true, reconciled: result.reconciled, reason: result.reason ?? result.reconciled?.error, receipt: result.file, summary: result.receipt ? receiptSummary(result.receipt) : undefined })
         : out.write('  move        not run, run it again after reviewing the recovery\n')
     }
     if (!result || result.nothing || !result.receipt) return args.json ? emit({ done: true, ok: result?.ok ?? true, moved: 0, restarted: result?.restarted }) : out.write('  nothing to move\n')
@@ -4809,18 +5243,21 @@ async function main(argv) {
     const refresh = !receipt.held?.length && sameAccount(active, receipt.toAccount) && result.targetChanged === true
     const note = result.reason ?? (result.restarted ? 'Claude Desktop reopened after the move' : refresh ? NOTE : null)
     if (args.json) {
-      return emit({ done: true, ok, complete: result.complete, receipt: file, summary: receiptSummary(receipt), moved: receipt.sessions.length,
+      return emit({ done: true, ok, complete: result.complete, partial: Boolean(receipt.localStopped && !receipt.localCancelledAt), receipt: file, summary: receiptSummary(receipt), moved: receipt.sessions.length,
         destinationLabel: receipt.to, heldCount: heldCount(receipt.held), heldAutomatic: Boolean(receipt.held?.length) && receipt.held.every(row => row.release === 'worker'),
-        sourceLabels: receipt.fromAccounts.map(source => source.label), rescuedTitles: receipt.sessions.filter(row => row.strategy === 'remote' && typeof row.title === 'string').map(row => row.title),
+        sourceLabels: receipt.fromAccounts.map(source => source.label),
         code: result.code ?? (!ok ? problems.length ? 'LOCAL_VERIFICATION_FAILED' : 'MOVE_BLOCKED' : null),
         retryable: retryableCode(result.code),
-        rescued: receipt.sessions.filter((row) => row.strategy === 'remote').length, cloudArchived: receipt.remote.length, newerCloud: result.newerCloud, pendingCloud: result.pendingCloud, pendingLabels: result.pendingLabels, held: result.held, waiting: waitingSessions(receipt), superseded: receipt.superseded.length - retired, retired, failed: receipt.failed, problems, checks, note, restart: refresh && !result.restarted, restarted: result.restarted, restartOutcome: result.restartOutcome, capacity: result.capacity })
+        cloudArchived: receipt.remote.length, newerCloud: result.newerCloud, pendingCloud: result.pendingCloud, pendingLabels: result.pendingLabels, held: result.held, waiting: waitingSessions(receipt), superseded: receipt.superseded.length - retired, retired, failed: receipt.failed, problems, checks, note, restart: refresh && !result.restarted, restarted: result.restarted, restartOutcome: result.restartOutcome })
     }
+    const failure = (f) => `${f.title || f.id} | ${f.error}`, kept = keptCopy(receipt)
     const troubles = [
-      ...receipt.failed.map((f) => `${f.title || f.id} | ${f.error}`),
+      ...receipt.failed.filter(f => !kept(f)).map(failure),
       ...problems.map((p) => `${p.title ? `${p.title} | ` : ''}${short(p.id)} | ${p.check} check failed`)
     ]
     if (troubles.length) out.write(`  failed      ${troubles.join('\n              ')}\n`)
+    const copies = receipt.failed.filter(kept).map(failure)
+    if (copies.length) out.write(`  kept        ${copies.join('\n              ')}\n`)
     if (!file) return
     out.write(`\n  receipt     ${file}\n  undo        npx claude-transplant undo\n${note ? `  then        ${note}\n` : ''}`)
   }
@@ -4834,12 +5271,12 @@ async function main(argv) {
     if (!result.ok || error) process.exitCode = 1
     if (args.json) return emit({ swept: true, ok: result.ok && !error, error, code: result.code ?? result.result?.code, retryable: retryableCode(result.code ?? result.result?.code), changed: result.verification?.changed ?? [], recovered: result.recovered,
       receipt: result.result?.file ?? result.verification?.receipt, summary: result.result?.summary ?? result.verification?.summary, failed, notMoved, problems,
-      moved: result.result?.added ?? result.result?.rescued ?? 0, rescuedTitles: result.result?.rescuedTitles, destinationLabel: result.result?.receipt?.to,
+      moved: result.result?.added ?? 0, destinationLabel: result.result?.receipt?.to,
       pendingLocal: result.result?.pendingLocal, restart: result.refreshRequired, cloudChecked: result.result?.cloudChecked ?? 0, cloudArchived: result.result?.cloudArchived ?? 0, complete: result.result?.complete ?? result.complete })
     return out.write(error ? `${error}\n` : `${quantity(result.verification?.changed.length ?? 0, 'metadata change')} detected\n`)
   }
   if (args.cmd === 'restart') {
-    const result = await executeMove(null, null, paths, { approve: args.restartApproved, approvalStartedAt: began, report: reporter(args.json) })
+    const result = await executeMove(null, null, paths, { approve: args.restartApproved, report: reporter(args.json) })
     if (result.plan) return showPlan(result.plan)
     if (!result.ok) process.exitCode = 1
     const note = result.reason ?? (result.restarted ? 'Claude Desktop restarted' : 'Claude Desktop is not running')
@@ -4851,7 +5288,7 @@ async function main(argv) {
     if (args.json) {
       if (result.nothing) return emit({ nothing: true })
       if (result.recoveryRequired) return emit({ done: true, ok: false, recoveryRequired: true, reason: 'Recovery must finish before cloud checks can be cancelled' })
-      if (result.refused) return emit({ refused: result.refused, code: result.code ?? 'LOCAL_VERIFICATION_FAILED', reason: result.reason ?? 'Keep local refused because a rescued target failed verification' })
+      if (result.refused) return emit({ refused: result.refused, code: result.code ?? 'LOCAL_VERIFICATION_FAILED', reason: result.reason ?? 'Moved sessions changed since the move' })
       return emit({ done: true, ok: result.ok, complete: result.complete, keptLocal: result.cancelled, heldCancelled: result.heldCancelled, labels: result.labels, sourceLabels: result.labels, summary: result.summary, failed: result.failed, notMoved: result.notMoved, problems: result.receipt.verification?.problems ?? [] })
     }
     if (result.nothing) return out.write('nothing pending\n')
@@ -4862,34 +5299,31 @@ async function main(argv) {
   if (args.cmd === 'finish') {
     const report = reporter(args.json)
     const deferred = await deferredWorkflow(paths)
-    const result = await finishWorkflow(paths, { approve: args.restartApproved, approvalStartedAt: began, moveOnly: args.moveOnly, report })
+    const result = await finishWorkflow(paths, { approve: args.restartApproved, moveOnly: args.moveOnly, report })
     if (result.plan) return showPlan(result.plan)
-    if (result.code === 'RESTART_CAPACITY') return showCapacity(result)
     if (result.ok === false || result.recoveryRequired || result.restoreProblems?.length || (!result.nothing && result.failed?.length) || result.problems?.length || result.pendingUndo?.length) process.exitCode = 1
     if (args.json) {
       if (result.nothing) return emit({ nothing: true, summary: result.summary, failed: result.failed ?? [], problems: result.problems ?? [] })
-      if (result.reconciled) return emit({ done: true, ok: false, recoveryRequired: true, reconciled: result.reconciled })
+      if (result.reconciled) return emit({ done: true, ok: false, code: result.code, recoveryRequired: true, reconciled: result.reconciled, reason: result.reason ?? result.reconciled?.error, receipt: result.file, summary: result.receipt ? receiptSummary(result.receipt) : undefined })
       if (result.recoveryRequired) return emit({ done: true, ok: false, recoveryRequired: true, reason: 'Recovery remains pending' })
       if (result.dest) return emit({ undone: result.receipt.at, sessions: result.receipt.sessions.length, restored: retiredCount(result.receipt), cloudRestored: result.receipt.remote?.length ?? 0, restart: Boolean(result.receipt.sessions.length || result.receipt.superseded?.length || result.receipt.remote?.length) })
       return emit({
         done: true,
         ok: result.ok,
         complete: result.complete,
+        partial: Boolean(result.receipt?.localStopped && !result.receipt.localCancelledAt),
         receipt: result.file,
         summary: result.summary,
         moved: result.receipt?.sessions.length ?? 0,
         destinationLabel: result.receipt?.to,
         heldCount: heldCount(result.receipt?.held),
         heldAutomatic: Boolean(result.receipt?.held?.length) && result.receipt.held.every(row => row.release === 'worker'),
-        rescuedTitles: result.receipt?.sessions.filter(row => row.strategy === 'remote' && typeof row.title === 'string').map(row => row.title),
         code: result.code ?? (result.restoreProblems?.length ? 'UNDO_BLOCKED' : null),
-        capacity: result.capacity,
         retryable: retryableCode(result.code),
         held: result.receipt?.held ?? [],
         waiting: result.receipt ? waitingSessions(result.receipt) : [],
         reason: result.reason,
         restarted: result.restarted,
-        rescued: result.rescued ?? 0,
         cloudArchived: result.cloudArchived ?? 0,
         cloudRestored: result.remoteRestored ?? 0,
         undoPartial: (result.remoteRestored ?? 0) > 0,
@@ -4918,7 +5352,7 @@ async function main(argv) {
     return out.write(result.complete ? '  cloud       all source checks complete\n' : `  pending     ${result.pendingCloud} cloud checks${pending}\n`)
   }
   if (args.cmd === 'undo') {
-    const result = await undo(paths, { approve: args.restartApproved, approvalStartedAt: began, report: reporter(args.json) })
+    const result = await undo(paths, { approve: args.restartApproved, report: reporter(args.json) })
     if (result.plan) return showPlan(result.plan)
     if (result.reason && !result.receipt) {
       process.exitCode = 1
@@ -4957,16 +5391,13 @@ async function main(argv) {
     if (result.restoreProblems) {
       return out.write(`  refused | source recovery is incomplete | nothing changed\n${result.restoreProblems.map((t) => `    ${t}`).join('\n')}\n`)
     }
-    const rescued = receipt.sessions.filter((row) => row.strategy === 'remote')
-    const rehomed = receipt.sessions.length - rescued.length
     const back = retiredCount(receipt)
     const cloudBack = receipt.remote?.length ?? 0
     return out.write([
-      rehomed ? `  ${count(rehomed)} desktop records → quarantine` : null,
-      rescued.length ? `  ${count(rescued.length)} rescued remote transcripts | ${count(rescued.length)} desktop records → quarantine` : null,
+      receipt.sessions.length ? `  ${count(receipt.sessions.length)} desktop records → quarantine` : null,
       back ? `  ${count(back)} source records put back` : null,
       cloudBack ? `  ${count(cloudBack)} cloud mirrors restored` : null,
-      '  shared transcripts unchanged ✓',
+      `  chat messages preserved ✓${receipt.sessions.some(row => row.bridgeAppend) ? ' | local bridge metadata preserved or restored' : ''}`,
       `  quarantine  ${result.dest}`,
       `  then        ${NOTE}`,
       ''
@@ -4975,15 +5406,22 @@ async function main(argv) {
   const all = await accounts(paths)
   if (args.cmd === 'accounts') {
     if (args.json) {
-      const latest = await latestReceipt(paths)
-      let recoveryProblem = latest?.corrupt ? { receipt: latest.file, error: 'The move record is unreadable' } : null
+      let recoveryProblem = null
+      const latest = await latestReceipt(paths).catch(error => {
+        if (error.code !== 'OLDER_MOVE') throw error
+        recoveryProblem = { receipt: error.file, error: error.message, code: error.code }
+        return null
+      })
+      recoveryProblem ??= latest?.corrupt ? { receipt: latest.file, error: 'The move record is unreadable' } : latest?.receipt?.localRecovery?.blocked ? { receipt: latest.file, error: latest.receipt.localRecovery.blocked } : null
       const deferred = await deferredWorkflow(paths, latest).catch(error => {
         recoveryProblem = { receipt: latest.file, error: error.message }
         return null
       })
       const table = deferred ? processTable(paths.claudeApp) : []
+      const identity = deferred ? await signedIn(paths, table) : null
       const timeouts = deferred?.mode === 'local' ? await idleTimeouts(paths, table) : new Map()
       const summary = latest?.receipt ? receiptSummary(latest.receipt) : null
+      const done = summary && !deferred && !recoveryProblem && !needsRecovery(latest.receipt) && finishOkay(latest.receipt) ? latest.receipt.to : null
       return emit(all.map(({ account, org, email, orgName, label, stats, active, signedIn, identityState, sessions, unreadable, activeAt }) => {
         const source = deferred?.sources.find((candidate) => sameAccount(candidate, { account, org }))
         const waiting = source ? deferred.mode === 'local'
@@ -4992,7 +5430,7 @@ async function main(argv) {
         const current = all.find(row => row.active), scheduler = table.some(row => desktopExecutable(row.executable)) &&
           (!current || [source, deferred?.receipt.toAccount].some(row => sameAccount(row, current))) &&
           (deferred?.receipt.held ?? []).some(row => row.release !== 'worker')
-        const presentation = pendingPresentation(deferred?.receipt ?? {}, source, { active, signedIn }, deferred?.mode, table, scheduler, timeouts)
+        const presentation = pendingPresentation(deferred?.receipt ?? {}, source, { active, signedIn }, deferred?.mode, table, scheduler, timeouts, identity)
         return {
           account,
           org,
@@ -5013,6 +5451,7 @@ async function main(argv) {
           kept: Boolean(latest?.receipt?.cloudChecks?.some(check => sameAccount(check, { account, org }) && check.status === 'cancelled')),
           receiptMoved: summary?.moved ?? null,
           receiptSummary: summary,
+          receiptDone: done,
           receiptDestination: source ? `${deferred.receipt.toAccount.account}/${deferred.receipt.toAccount.org}` : null,
           pendingFailures: source?.failures ?? [],
           receipt: latest?.file ?? null,
@@ -5071,7 +5510,6 @@ async function main(argv) {
       inv.there.length ? `${count(inv.there.length)} already there` : null,
       inv.blocked.length ? `${count(inv.blocked.length)} blocked` : null,
       inv.cloud?.matches.length ? `${count(inv.cloud.matches.length)} cloud mirrors` : null,
-      inv.cloud?.matches.some((match) => match.target.kind === 'rescue') ? `${count(inv.cloud.matches.filter((match) => match.target.kind === 'rescue').length)} cloud rescue` : null,
       inv.cloud?.blocked.length ? `${count(inv.cloud.blocked.length)} cloud blocked` : null,
       inv.cloud?.waiting?.length ? `${count(inv.cloud.waiting.length)} remote sessions open` : null,
       inv.cloud?.later.length ? `${count(inv.cloud.later.length)} newer cloud sessions left for next move` : null,
@@ -5085,7 +5523,7 @@ async function main(argv) {
     if (p) {
       let text = `${p.receipt?.sessions?.length ?? 0} sessions | interrupted finalization, reconciled on the next move`
       if (p.corrupt) text = `${p.name} | corrupt receipt, set aside on the next move`
-      else if (p.receipt.pending) text = `${p.receipt.pending.title} | interrupted ${p.receipt.pending.strategy === 'rehome' ? 'record placement' : 'remote rescue'}, reconciled on the next move`
+      else if (p.receipt.pending) text = `${p.receipt.pending.title} | interrupted record placement, reconciled on the next move`
       else if (p.receipt.retiring) text = `${p.receipt.retiring.length} entries | interrupted retirement, reconciled on the next move`
       else if (p.receipt.undoing) text = `${p.receipt.undoing.length} sessions | interrupted undo, reconciled on the next move`
       report('pending', text)
@@ -5099,10 +5537,10 @@ async function main(argv) {
     const failures = inventoryFailures(inv)
     if (failures.length) process.exitCode = 1
     return args.json
-      ? emit({ done: true, ok: !failures.length, dry: true, moved: 0, planned: inv.move.length, cloudPlanned: inv.cloud.matches.length, cloudRescues: inv.cloud.matches.filter((match) => match.target.kind === 'rescue').length, pendingCloud: inv.pendingCloud, retiring, failed: failures })
+      ? emit({ done: true, ok: !failures.length, dry: true, moved: 0, planned: inv.move.length, cloudPlanned: inv.cloud.matches.length, pendingCloud: inv.pendingCloud, retiring, failed: failures })
       : out.write(inv.move.length || retiring ? '  dry run     nothing written\n' : failures.length ? '  dry run     blocked records must be resolved\n' : '  nothing to move\n')
   }
-  const result = await executeMove(from, to, paths, { report, cloud, cloudRequested: args.cloud, cloudError, requestedAt, approve: args.restartApproved, approvalStartedAt: began, moveOnly: args.moveOnly, summary })
+  const result = await executeMove(from, to, paths, { report, cloud, cloudRequested: args.cloud, cloudError, requestedAt, approve: args.restartApproved, moveOnly: args.moveOnly, summary })
   return showMove(await completeActiveCloud(result, paths, { cloud, report }))
 }
 
