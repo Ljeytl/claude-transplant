@@ -41,6 +41,53 @@ Where it fits next to the other tools people find for this problem:
 | claude-code-session-restorer | rebuilds record files from transcripts on Windows | recovers a sidebar whose records were deleted |
 | claude-transplant | moves record files between accounts, verified, with undo | history follows you, one account lists each session |
 
+## Preserve sidebar sections
+
+`sections` exports and restores Claude Desktop sidebar layouts through generated JavaScript. It preserves custom names, section order, conversation membership and member order, empty groups, pins, and the stored display settings, including collapsed state, sorting, and visibility. The backup contains sidebar settings, identifiers, and any paths in those settings; it contains no conversation transcripts. Treat it as private.
+
+This is a manual developer-console workflow. The menubar Move operation does not include section preservation. Schema inspection used Claude Desktop 4.16336.0; automated checks use synthetic storage and browser-script execution. A restore in a running Claude Desktop application is **unverified**.
+
+1. Generate the backup script:
+
+   ```bash
+   node transplant.js sections backup-script > backup-sections.js
+   ```
+
+2. Run the generated script in the developer console for the Claude application frame. It downloads `claude-sections-backup.json`. The correct frame has a `dframe-store` localStorage entry; the script refuses an absent store, an unsupported version, malformed layout tables, or duplicate section identifiers. Keep this file before reorganizing anything.
+
+3. Before restoring, close other Claude windows and pause activity. Run the backup script again and save that download separately as `claude-sections-current.json`. Preview the restore offline:
+
+   ```bash
+   node transplant.js sections plan \
+     --source claude-sections-backup.json \
+     --current claude-sections-current.json > sections-plan.json
+   ```
+
+   The plan lists exact before and after values for each changed storage key. A restore replaces the captured layout fields across the scopes in the backup while retaining unrelated settings from the current snapshot. Review it before applying.
+
+4. Generate the restore and undo scripts:
+
+   ```bash
+   node transplant.js sections apply-script --plan sections-plan.json > restore-sections.js
+   node transplant.js sections undo-script --plan sections-plan.json > undo-sections.js
+   ```
+
+5. Run the restore script in the same Claude application frame. The script reloads that frame immediately after success so the application reads the restored settings. The script verifies the origin and current values, saves a receipt in localStorage before changing any layout key, and verifies its writes. If the layout has changed since the preview, it refuses before writing. Export a fresh current snapshot and build another plan.
+
+Keep the plan and undo script. Undo restores exact previous storage values and refuses later edits. An interrupted operation leaves a pending receipt; running the undo script restores its original values when every affected key still matches either its recorded before or after value. These checks cannot provide a transaction across multiple active application windows, so other windows and background activity must remain stopped throughout restore and undo.
+
+For copying a layout between accounts, add exact `--from-scope account/org`, `--to-scope account/org`, and `--mapping sessions.json` arguments to `sections plan`. Scope keys are in the backup's `customGroupsByScope` and `codeSidebarByScope` tables. The mapping is a JSON object such as:
+
+```json
+{
+  "code:local_SOURCE_SESSION_ID": "code:local_DESTINATION_SESSION_ID"
+}
+```
+
+Use the exact conversation references from the backup and destination. Code sessions that retain their identifiers use the same value on both sides. The planner maps only listed references, reports omitted memberships, preserves existing unrelated scopes, and refuses a differing destination layout. Pinned items from the mapped conversations are appended to the existing pinned order. Regular Chat membership can be restored in the same account; copying a layout to another account does **not** transfer regular Chat conversations or verify their availability there.
+
+All `sections` CLI commands read only the explicitly supplied files and print to stdout. They do not access the Claude profile, restart the app, read credentials, or call a network endpoint. Only execution of the generated restore or undo scripts changes application storage. A change to supported storage formats or section commands updates this section in the same change.
+
 ## Install
 
 Node 22 or newer. The menubar also needs the Xcode command line tools: `xcode-select --install`

@@ -10,7 +10,7 @@ import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { accounts, cloudClient, conversation, conversationMatch, executeMove, finishHeld, finishPending, finishWorkflow, idleTimeouts, inventory, keepLocal, layout, learnDesktopLogin, memoryBudget, menubarHeapMiB, move, normalize, parseProcesses, pendingPresentation, readReceipt, receiptSummary, restartPlan, semantic, signedIn, step, sweep, undo, verifyPlaced, withDesktopRestart, writeNew } from './transplant.js'
+import { sectionSnapshot, sectionPlan, applySectionPlan, sectionBackupScript, sectionRestoreScript, sectionsCommand, accounts, cloudClient, conversation, conversationMatch, executeMove, finishHeld, finishPending, finishWorkflow, idleTimeouts, inventory, keepLocal, layout, learnDesktopLogin, memoryBudget, menubarHeapMiB, move, normalize, parseProcesses, pendingPresentation, readReceipt, receiptSummary, restartPlan, semantic, signedIn, step, sweep, undo, verifyPlaced, withDesktopRestart, writeNew } from './transplant.js'
 import { scan, TORN_RECORD_LIMIT, transcriptRecords } from './transplant.js'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
@@ -12553,4 +12553,212 @@ test('native string-size errors during final verification become scoped parser l
   now += 60000
   assert.equal((await finishPending(f.h.paths, f.options)).pending, true)
   assert.equal(f.rows[0].reads, reads)
+})
+
+const sectionStore = state => JSON.stringify({ state, version: 1, shared: 1 })
+const sectionMemory = initial => {
+  const data = new Map(Object.entries(initial))
+  return { getItem: key => data.get(key) ?? null, setItem: (key, value) => data.set(key, value), removeItem: key => data.delete(key), data }
+}
+const sectionFixture = (state, legacy = {}) => sectionSnapshot(sectionMemory({ 'dframe-store': sectionStore(state), ...legacy }), 'https://claude.ai')
+const sectionLayout = () => ({
+  customGroupsByScope: { 'account/org': {
+    groups: [{ id: 'later', name: 'Later 🧪', mode: 'code', icon: 'star' }, { id: 'now', name: 'Now', mode: 'code' }, { id: 'empty', name: 'Empty', mode: 'chat' }],
+    assignments: { 'code:one': 'now', 'code:two': 'later', 'chat:three': 'empty' },
+    order: { later: ['code:two'], now: ['code:one'], empty: ['chat:three'] },
+    orderedGroups: ['later', 'now', 'empty'], pinnedName: 'Priority', pinnedAfter: 'later'
+  } },
+  codeSidebarByScope: { 'account/org': { prefsSeeded: true, migratedFrom: 1, sections: [
+    { id: 'pinned', kind: 'pinned', order: 0, shown: true, collapsed: false },
+    { id: 'later', kind: 'manual', name: 'Later 🧪', order: 1, members: ['code:two'], collapsed: true, groupBy: 'none', sortBy: 'alpha', ascending: true, show: { emptyGroups: true } },
+    { id: 'now', kind: 'manual', order: 2, members: ['code:one'], shown: false },
+    { id: 'sessions', kind: 'sessions', order: 3 }
+  ] } },
+  pinnedOrder: ['code:two', 'chat:three'], navPinnedIds: ['code:one'], collapsedGroups: ['custom-later']
+})
+
+test('sections snapshots contain sidebar stores only and reject unsupported formats', () => {
+  const memory = sectionMemory({ 'dframe-store': sectionStore(sectionLayout()), cookie: 'secret', conversation: 'private' })
+  const snapshot = sectionSnapshot(memory, 'https://claude.ai')
+  assert.equal(JSON.stringify(snapshot).includes('secret'), false)
+  assert.equal(JSON.stringify(snapshot).includes('private'), false)
+  assert.throws(() => sectionSnapshot(sectionMemory({}), 'https://claude.ai'), /absent/)
+  assert.throws(() => sectionSnapshot(sectionMemory({ 'dframe-store': '{' }), 'https://claude.ai'))
+  assert.throws(() => sectionSnapshot(sectionMemory({ 'dframe-store': JSON.stringify({ version: 2, state: {} }) }), 'https://claude.ai'), /version/)
+})
+
+test('sections restore keeps full section metadata, ordering, empty groups, Chat membership and unrelated settings', () => {
+  const source = sectionFixture({ ...sectionLayout(), sidebarWidth: 200 })
+  const current = sectionFixture({ sidebarWidth: 400, interfaceFont: 'system', customGroupsByScope: {}, codeSidebarByScope: {} })
+  const plan = sectionPlan(source, current)
+  const state = JSON.parse(plan.changes[0].after).state
+  assert.deepEqual(state.customGroupsByScope, sectionLayout().customGroupsByScope)
+  assert.deepEqual(state.codeSidebarByScope, sectionLayout().codeSidebarByScope)
+  assert.deepEqual(state.pinnedOrder, ['code:two', 'chat:three'])
+  assert.equal(state.sidebarWidth, 400)
+  assert.equal(state.interfaceFont, 'system')
+  assert.deepEqual(sectionPlan(source, source).changes, [])
+  assert.throws(() => sectionPlan(source, { ...current, origin: 'https://example.com' }), /origins/)
+})
+
+test('sections cross-account plans remap only explicit members and preserve source and other scopes', () => {
+  const state = sectionLayout(), source = sectionFixture(state), original = JSON.stringify(source)
+  const current = sectionFixture({ ...state, customGroupsByScope: { 'other/org': { groups: [], assignments: {}, order: {} } }, codeSidebarByScope: {}, pinnedOrder: ['chat:existing'] })
+  const options = { fromScope: 'account/org', toScope: 'destination/org', mapping: { 'code:one': 'code:one', 'code:two': 'code:new-two' } }
+  const plan = sectionPlan(source, current, options), result = JSON.parse(plan.changes[0].after).state
+  assert.equal(JSON.stringify(source), original)
+  assert.deepEqual(result.customGroupsByScope['other/org'], { groups: [], assignments: {}, order: {} })
+  assert.deepEqual(result.customGroupsByScope['destination/org'].assignments, { 'code:one': 'now', 'code:new-two': 'later' })
+  assert.deepEqual(result.customGroupsByScope['destination/org'].orderedGroups, ['later', 'now', 'empty'])
+  assert.deepEqual(result.codeSidebarByScope['destination/org'].sections[1].members, ['code:new-two'])
+  assert.deepEqual(result.pinnedOrder, ['chat:existing', 'code:new-two'])
+  assert(plan.warnings.some(row => row.includes('chat:three')))
+  assert(plan.warnings.some(row => row.includes('not verified')))
+  assert.throws(() => sectionPlan(source, current, { ...options, mapping: undefined }), /mapping/)
+  assert.throws(() => sectionPlan(source, current, { ...options, mapping: { 'chat:three': 'code:one' } }), /types/)
+  assert.throws(() => sectionPlan(source, current, { ...options, mapping: { 'code:one': 'code:same', 'code:two': 'code:same' } }), /unique/)
+  const occupied = sectionFixture({ customGroupsByScope: { 'destination/org': { groups: [], assignments: {}, order: {} } } })
+  assert.throws(() => sectionPlan(source, occupied, options), /already exists/)
+})
+
+test('sections restore includes legacy mirrors and undo restores exact original bytes', () => {
+  const source = sectionFixture(sectionLayout(), { 'dframe-group-scopes': JSON.stringify({ 'account/org': sectionLayout().customGroupsByScope['account/org'] }), 'dframe-code-sections': JSON.stringify({ 'account/org': sectionLayout().codeSidebarByScope['account/org'] }) })
+  const current = sectionFixture({ sidebarWidth: 300 })
+  const memory = sectionMemory(Object.fromEntries(Object.entries(current.stores).filter(([, value]) => value !== null)))
+  const plan = sectionPlan(source, current)
+  assert.equal(plan.changes.length, 3)
+  assert.equal(applySectionPlan(memory, source.origin, plan, 'receipt').status, 'applied')
+  assert.equal(applySectionPlan(memory, source.origin, plan, 'receipt').alreadyApplied, true)
+  assert.equal(applySectionPlan(memory, source.origin, plan, 'receipt', true).status, 'undone')
+  for (const [key, value] of Object.entries(current.stores)) assert.equal(memory.getItem(key), value)
+})
+
+test('sections refuse stale previews, later edits, wrong origins and unapproved keys before any write', () => {
+  const source = sectionFixture(sectionLayout()), current = sectionFixture({})
+  const plan = sectionPlan(source, current), memory = sectionMemory(current.stores)
+  memory.setItem('dframe-store', sectionStore({ changed: true }))
+  const before = [...memory.data]
+  assert.throws(() => applySectionPlan(memory, source.origin, plan, 'receipt'), /changed since preview/)
+  assert.deepEqual([...memory.data], before)
+  assert.throws(() => applySectionPlan(memory, 'https://other.com', plan, 'receipt'), /origin/)
+  assert.throws(() => sectionRestoreScript({ ...plan, changes: [{ key: 'auth', before: null, after: '{}' }] }), /storage key/)
+  assert.throws(() => sectionRestoreScript({ ...plan, changes: [...plan.changes, ...plan.changes] }), /repeated/)
+  memory.setItem('dframe-store', current.stores['dframe-store'])
+  applySectionPlan(memory, source.origin, plan, 'receipt')
+  memory.setItem('dframe-store', sectionStore({ changed: true }))
+  assert.throws(() => applySectionPlan(memory, source.origin, plan, 'receipt', true), /changed since preview/)
+})
+
+test('sections pending receipts recover interrupted multi-key restores and interrupted undo', () => {
+  const source = sectionFixture(sectionLayout(), { 'dframe-group-scopes': '{}' }), current = sectionFixture({})
+  const plan = sectionPlan(source, current), memory = sectionMemory(current.stores)
+  const write = memory.setItem, remove = memory.removeItem
+  let fail = true
+  const maybeFail = key => { if (key === 'dframe-group-scopes' && fail) { fail = false; throw new Error('disk full') } }
+  memory.setItem = (key, value) => { maybeFail(key); return write(key, value) }
+  memory.removeItem = key => { maybeFail(key); return remove(key) }
+  assert.throws(() => applySectionPlan(memory, source.origin, plan, 'receipt'), /disk full/)
+  assert.equal(JSON.parse(memory.getItem('receipt')).status, 'pending')
+  assert.equal(applySectionPlan(memory, source.origin, plan, 'receipt', true).status, 'undone')
+  for (const [key, value] of Object.entries(current.stores)) assert.equal(memory.getItem(key), value)
+  applySectionPlan(memory, source.origin, plan, 'receipt')
+  fail = true
+  assert.throws(() => applySectionPlan(memory, source.origin, plan, 'receipt', true), /disk full/)
+  assert.equal(applySectionPlan(memory, source.origin, plan, 'receipt', true).status, 'undone')
+})
+
+test('sections generated browser scripts execute independently and safely escape section names', async () => {
+  const { runInNewContext } = await import('node:vm')
+  const source = sectionFixture({ ...sectionLayout(), collapsedGroups: ['</script>\u2028` ${throwError()}'] }), current = sectionFixture({})
+  const plan = sectionPlan(source, current), memory = sectionMemory(current.stores)
+  let reloads = 0
+  const context = { localStorage: memory, location: { origin: source.origin, reload() { reloads++ } } }
+  assert.equal(runInNewContext(sectionRestoreScript(plan), context).status, 'applied')
+  assert.equal(runInNewContext(sectionRestoreScript(plan, true), context).status, 'undone')
+  assert.equal(reloads, 2)
+  let downloaded
+  Object.assign(context, { Blob: class { constructor(parts) { downloaded = JSON.parse(parts[0]) } }, URL: { createObjectURL: () => 'blob:test', revokeObjectURL: () => {} }, document: { createElement: () => ({ click() {} }) }, setTimeout: callback => callback() })
+  assert.equal(runInNewContext(sectionBackupScript(), context).exported, true)
+  assert.equal(downloaded.format, 'claude-transplant-sections')
+})
+
+test('sections CLI validates commands and required inputs without accessing Claude state', async () => {
+  assert.match(await sectionsCommand(['--help']), /No command reads or writes Claude data/)
+  assert.match(await sectionsCommand(['backup-script']), /sectionSnapshot/)
+  await assert.rejects(sectionsCommand(['plan']), /source.*required/)
+  await assert.rejects(sectionsCommand(['backup-script', '--cloud', 'yes']), /Invalid/)
+  await assert.rejects(sectionsCommand(['apply-script', '--plan', 'one', '--plan', 'two']), /Invalid/)
+  await assert.rejects(sectionsCommand(['unknown']), /Unknown/)
+})
+
+
+test('sections do not change layout when saving the recovery receipt fails', () => {
+  const source = sectionFixture(sectionLayout()), current = sectionFixture({})
+  const plan = sectionPlan(source, current), memory = sectionMemory(current.stores)
+  memory.setItem = () => {}
+  assert.throws(() => applySectionPlan(memory, source.origin, plan, 'receipt'), /save layout receipt/)
+  assert.equal(memory.getItem('dframe-store'), current.stores['dframe-store'])
+  assert.throws(() => applySectionPlan(memory, source.origin, plan, 'dframe-store'), /receipt key/)
+})
+
+test('sections detect a failed completion receipt and retain recovery data', () => {
+  const source = sectionFixture(sectionLayout()), current = sectionFixture({})
+  const plan = sectionPlan(source, current), memory = sectionMemory(current.stores), write = memory.setItem
+  memory.setItem = (key, value) => { if (key === 'receipt' && JSON.parse(value).status === 'applied') return; write(key, value) }
+  assert.throws(() => applySectionPlan(memory, source.origin, plan, 'receipt'), /receipt did not verify/)
+  assert.equal(JSON.parse(memory.getItem('receipt')).status, 'pending')
+  assert.equal(applySectionPlan(memory, source.origin, plan, 'receipt', true).status, 'undone')
+})
+
+test('sections cross-account plans support legacy layout tables without inventing conversation transfers', () => {
+  const layout = sectionLayout(), source = sectionFixture({}, { 'dframe-group-scopes': JSON.stringify(layout.customGroupsByScope), 'dframe-code-sections': JSON.stringify(layout.codeSidebarByScope) }), current = sectionFixture({})
+  const plan = sectionPlan(source, current, { fromScope: 'account/org', toScope: 'destination/org', mapping: { 'chat:three': 'chat:imported', 'code:two': 'code:two' } })
+  const groups = JSON.parse(plan.changes.find(change => change.key === 'dframe-group-scopes').after)
+  assert.deepEqual(groups['destination/org'].assignments, { 'code:two': 'later', 'chat:imported': 'empty' })
+  assert.deepEqual(groups['destination/org'].order.empty, ['chat:imported'])
+  const modern = JSON.parse(plan.changes.find(change => change.key === 'dframe-store').after).state
+  assert.deepEqual(modern.customGroupsByScope['destination/org'], groups['destination/org'])
+  assert.deepEqual(modern.codeSidebarByScope['destination/org'].sections[1].members, ['code:two'])
+  assert(plan.warnings.some(warning => warning.includes('not verified')))
+})
+
+test('sections CLI reads bounded snapshots and produces executable plans through the real entry point', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'sections-cli-'))
+  try {
+    const source = path.join(root, 'source.json'), current = path.join(root, 'current.json'), planFile = path.join(root, 'plan.json')
+    await writeFile(source, JSON.stringify(sectionFixture(sectionLayout())))
+    await writeFile(current, JSON.stringify(sectionFixture({})))
+    const args = ['plan', '--source', source, '--current', current]
+    const plan = JSON.parse(await sectionsCommand(args))
+    await writeFile(planFile, JSON.stringify(plan))
+    assert.match(await sectionsCommand(['apply-script', '--plan', planFile]), /location.reload/)
+    assert.match(await sectionsCommand(['undo-script', '--plan', planFile]), /applySectionPlan/)
+    const result = spawnSync(process.execPath, [path.join(here, 'transplant.js'), 'sections', ...args], { encoding: 'utf8', env: { ...process.env, HOME: root } })
+    assert.equal(result.status, 0, result.stderr)
+    assert.deepEqual(JSON.parse(result.stdout), plan)
+    await fs.truncate(source, 17 * 1024 * 1024)
+    await assert.rejects(sectionsCommand(args), /under 16 MiB/)
+    await assert.rejects(sectionsCommand(['plan', '--source', root, '--current', current]), /regular JSON/)
+  } finally { await fs.rm(root, { recursive: true, force: true }) }
+})
+
+test('sections reject malformed layout tables before generating or applying a restore', () => {
+  for (const state of [
+    { customGroupsByScope: [] },
+    { customGroupsByScope: { 'account/org': { groups: [], assignments: [], order: {} } } },
+    { customGroupsByScope: { 'account/org': { groups: [{ id: 'one', name: 'One' }, { id: 'one', name: 'Duplicate' }], assignments: {}, order: {} } } },
+    { customGroupsByScope: { 'account/org': { groups: [], assignments: {}, order: { one: [123] } } } },
+    { codeSidebarByScope: { 'account/org': { sections: [{ id: 'one', kind: 'manual', members: [123] }] } } },
+    { codeSidebarByScope: { 'account/org': { sections: [{ id: 'one', kind: 'manual' }, { id: 'one', kind: 'manual' }] } } },
+    { pinnedOrder: 'one' },
+    { navPinnedIds: [null] }
+  ]) assert.throws(() => sectionFixture(state), /Unsupported|Duplicate/)
+  const source = sectionFixture(sectionLayout()), current = sectionFixture({})
+  const plan = sectionPlan(source, current)
+  plan.changes[0].after = sectionStore({ codeSidebarByScope: [] })
+  assert.throws(() => sectionRestoreScript(plan), /Unsupported/)
+  const memory = sectionMemory(current.stores)
+  assert.throws(() => applySectionPlan(memory, source.origin, plan, 'receipt'), /Unsupported/)
+  assert.equal(memory.getItem('receipt'), null)
+  assert.equal(memory.getItem('dframe-store'), current.stores['dframe-store'])
 })

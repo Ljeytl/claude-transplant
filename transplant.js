@@ -53,6 +53,7 @@ const HELP = `claude-transplant   move Claude Code history between accounts
   claude-transplant undo        restore source entries and task registrations, with restart approval if needed
   claude-transplant finish      recover interrupted transfers, finish held records or active-source cloud work
   claude-transplant keep-local  cancel held work and cloud checks, keep completed moves
+  claude-transplant sections    back up, preview and restore custom sidebar layouts
   claude-transplant accounts    list accounts
   claude-transplant restart     plan an explicit Desktop restart
   claude-transplant sweep       verify placed metadata and retry the active pending source
@@ -5301,6 +5302,253 @@ async function menubar(paths, remove, snapshot) {
   return `menubar installed | starts at login | ${app}`
 }
 
+const SECTION_STORAGE_KEYS = ['dframe-store', 'dframe-code-sections', 'dframe-group-scopes']
+const SECTION_FIELDS = ['customGroupsByScope', 'codeSidebarByScope', 'pendingLegacyGroupMigration', 'pinnedOrder', 'homeProjectsPinnedOrder', 'collapsedGroups', 'collapsedFamilies', 'groupByByMode', 'sortByByMode', 'navPinnedIds', 'navPinV', 'folderAppearanceByKey', 'sidebarRowCountsByScope']
+const sectionObject = value => value !== null && typeof value === 'object' && !Array.isArray(value)
+const sectionJson = raw => { const value = JSON.parse(raw); if (!sectionObject(value)) throw new Error('Unsupported sidebar storage'); return value }
+
+function validateSectionLayout(state) {
+  const strings = value => Array.isArray(value) && value.every(item => typeof item === 'string')
+  const uniqueIds = rows => {
+    const ids = rows.map(row => row.id)
+    if (new Set(ids).size !== ids.length) throw new Error('Duplicate sidebar layout identifiers')
+  }
+  const groups = value => {
+    if (!sectionObject(value) || !Array.isArray(value.groups) || !sectionObject(value.assignments) || !sectionObject(value.order) ||
+        value.groups.some(group => !sectionObject(group) || typeof group.id !== 'string' || typeof group.name !== 'string') ||
+        Object.values(value.assignments).some(id => typeof id !== 'string') || Object.values(value.order).some(order => !strings(order))) throw new Error('Unsupported custom group layout')
+    uniqueIds(value.groups)
+  }
+  const sections = value => {
+    if (!sectionObject(value) || !Array.isArray(value.sections) || value.sections.some(section => !sectionObject(section) || typeof section.id !== 'string' || typeof section.kind !== 'string' || Object.hasOwn(section, 'members') && !strings(section.members))) throw new Error('Unsupported Code section layout')
+    uniqueIds(value.sections)
+  }
+  for (const [field, validate] of [['customGroupsByScope', groups], ['codeSidebarByScope', sections]]) {
+    if (!Object.hasOwn(state, field)) continue
+    if (!sectionObject(state[field])) throw new Error('Unsupported sidebar scope table')
+    for (const layout of Object.values(state[field])) validate(layout)
+  }
+  if (state.pendingLegacyGroupMigration != null) groups(state.pendingLegacyGroupMigration)
+  for (const field of ['pinnedOrder', 'homeProjectsPinnedOrder', 'collapsedGroups', 'collapsedFamilies', 'navPinnedIds']) {
+    if (!Object.hasOwn(state, field) || field === 'navPinnedIds' && state[field] === null) continue
+    if (!strings(state[field])) throw new Error('Unsupported sidebar ordered list')
+  }
+}
+
+export function sectionSnapshot(storage, origin) {
+  const stores = Object.fromEntries(SECTION_STORAGE_KEYS.map(key => [key, storage.getItem(key)]))
+  const snapshot = { format: 'claude-transplant-sections', version: 1, origin, stores }
+  validateSectionSnapshot(snapshot)
+  return snapshot
+}
+
+export function validateSectionSnapshot(snapshot) {
+  if (!sectionObject(snapshot) || snapshot.format !== 'claude-transplant-sections' || snapshot.version !== 1 || typeof snapshot.origin !== 'string' || !snapshot.origin || !sectionObject(snapshot.stores)) throw new Error('Unsupported sections snapshot')
+  for (const key of SECTION_STORAGE_KEYS) {
+    const raw = snapshot.stores[key]
+    if (raw !== null && typeof raw !== 'string') throw new Error(`Missing or invalid ${key}`)
+    if (raw !== null) sectionJson(raw)
+  }
+  if (snapshot.stores['dframe-store'] === null) throw new Error('Claude sidebar store is absent; export from the Claude application frame')
+  const store = sectionJson(snapshot.stores['dframe-store'])
+  if (store.version !== 1 || !sectionObject(store.state)) throw new Error('Unsupported Claude sidebar store version')
+  validateSectionLayout(store.state)
+  for (const [key, field] of [['dframe-group-scopes', 'customGroupsByScope'], ['dframe-code-sections', 'codeSidebarByScope']]) {
+    if (snapshot.stores[key] !== null) validateSectionLayout({ [field]: sectionJson(snapshot.stores[key]) })
+  }
+  return snapshot
+}
+
+export function sectionPlan(source, current, options = {}) {
+  validateSectionSnapshot(source)
+  validateSectionSnapshot(current)
+  if (source.origin !== current.origin) throw new Error('Source and destination origins differ')
+  const stores = { ...current.stores }, warnings = []
+  const scoped = options.fromScope !== undefined || options.toScope !== undefined
+  const validScope = value => typeof value === 'string' && /^[^/]+\/[^/]+$/.test(value)
+  if (scoped && (!validScope(options.fromScope) || !validScope(options.toScope))) throw new Error('Both scopes must be exact account/org pairs')
+  if (scoped && options.fromScope === options.toScope) throw new Error('Omit scope options for a same-account layout restore')
+  if (!scoped && options.mapping !== undefined) throw new Error('A session mapping requires source and destination scopes')
+  const sourceStore = sectionJson(source.stores['dframe-store'])
+  const targetStore = sectionJson(current.stores['dframe-store'])
+  if (!scoped) {
+    for (const field of SECTION_FIELDS) {
+      if (Object.hasOwn(sourceStore.state, field)) targetStore.state[field] = structuredClone(sourceStore.state[field])
+      else delete targetStore.state[field]
+    }
+    for (const key of SECTION_STORAGE_KEYS.slice(1)) stores[key] = source.stores[key]
+  } else {
+    if (!sectionObject(options.mapping) || !Object.keys(options.mapping).length) throw new Error('Cross-account layouts require an explicit session mapping; this command does not move conversations')
+    const mapping = new Map(Object.entries(options.mapping))
+    const supportedRef = ref => typeof ref === 'string' && /^(code|chat|cowork|scheduled-task):.+/.test(ref)
+    if ([...mapping].some(([a, b]) => !supportedRef(a) || !supportedRef(b) || a.split(':')[0] !== b.split(':')[0]) || new Set(mapping.values()).size !== mapping.size) throw new Error('Session mapping must use unique, matching conversation types')
+    const remap = refs => {
+      if (!Array.isArray(refs) || refs.some(ref => typeof ref !== 'string')) throw new Error('Unsupported sidebar member list')
+      return refs.flatMap(ref => {
+        if (mapping.has(ref)) return [mapping.get(ref)]
+        warnings.push(`Unmapped conversation omitted: ${ref}`)
+        return []
+      })
+    }
+    const remapGroups = value => {
+      if (!sectionObject(value) || !Array.isArray(value.groups) || !sectionObject(value.assignments) || !sectionObject(value.order)) throw new Error('Unsupported custom group layout')
+      return { ...value,
+        assignments: Object.fromEntries(Object.entries(value.assignments).flatMap(([ref, group]) => remap([ref]).map(mapped => [mapped, group]))),
+        order: Object.fromEntries(Object.entries(value.order).map(([group, refs]) => [group, remap(refs)])) }
+    }
+    const remapSections = value => {
+      if (!sectionObject(value) || !Array.isArray(value.sections)) throw new Error('Unsupported Code section layout')
+      return { ...value, sections: value.sections.map(section => {
+        if (!sectionObject(section)) throw new Error('Unsupported Code section')
+        return Object.hasOwn(section, 'members') ? { ...section, members: remap(section.members) } : section
+      }) }
+    }
+    let found = false
+    const rehome = (sourceTable, targetTable, transform) => {
+      if (!sectionObject(sourceTable) || !Object.hasOwn(sourceTable, options.fromScope)) return targetTable
+      found = true
+      if (targetTable !== undefined && targetTable !== null && !sectionObject(targetTable)) throw new Error('Unsupported destination scope table')
+      const value = transform(structuredClone(sourceTable[options.fromScope]))
+      if (Object.hasOwn(targetTable ?? {}, options.toScope) && JSON.stringify(targetTable[options.toScope]) !== JSON.stringify(value)) throw new Error('Destination layout already exists and differs; preserve it or restore explicitly')
+      return { ...targetTable, [options.toScope]: value }
+    }
+    for (const [field, key, transform] of [['customGroupsByScope', 'dframe-group-scopes', remapGroups], ['codeSidebarByScope', 'dframe-code-sections', remapSections]]) {
+      const sourceTable = sourceStore.state[field] ?? (source.stores[key] === null ? undefined : sectionJson(source.stores[key]))
+      const table = rehome(sourceTable, targetStore.state[field], transform)
+      if (table !== undefined) targetStore.state[field] = table
+    }
+    for (const [key, transform] of [['dframe-group-scopes', remapGroups], ['dframe-code-sections', remapSections]]) {
+      const table = rehome(source.stores[key] === null ? {} : sectionJson(source.stores[key]), current.stores[key] === null ? {} : sectionJson(current.stores[key]), transform)
+      if (Object.keys(table).length || current.stores[key] !== null) stores[key] = JSON.stringify(table)
+    }
+    if (!found) throw new Error('Source scope has no supported section layout')
+    for (const field of ['pinnedOrder', 'homeProjectsPinnedOrder', 'navPinnedIds']) {
+      if (!Array.isArray(sourceStore.state[field])) continue
+      const added = sourceStore.state[field].filter(ref => mapping.has(ref)).map(ref => mapping.get(ref))
+      if (added.length) {
+        const existing = targetStore.state[field]
+        if (existing != null && !Array.isArray(existing)) throw new Error('Unsupported destination pinned order')
+        targetStore.state[field] = [...new Set([...(existing ?? []), ...added])]
+      }
+    }
+    warnings.push('Conversation availability is not verified. A mapping is not proof of a conversation transfer; regular Chat conversations must already exist in the destination.')
+  }
+  const targetRaw = JSON.stringify(targetStore)
+  stores['dframe-store'] = targetRaw === JSON.stringify(sectionJson(current.stores['dframe-store'])) ? current.stores['dframe-store'] : targetRaw
+  const changes = SECTION_STORAGE_KEYS.filter(key => stores[key] !== current.stores[key]).map(key => ({ key, before: current.stores[key], after: stores[key] }))
+  const plan = { format: 'claude-transplant-sections-plan', version: 1, origin: current.origin, changes, warnings: [...new Set(warnings)] }
+  validateSectionPlan(plan)
+  return plan
+}
+
+export function validateSectionPlan(plan) {
+  if (!sectionObject(plan) || plan.format !== 'claude-transplant-sections-plan' || plan.version !== 1 || typeof plan.origin !== 'string' || !plan.origin || !Array.isArray(plan.changes)) throw new Error('Unsupported sections plan')
+  const keys = new Set()
+  for (const change of plan.changes) {
+    if (!sectionObject(change) || !SECTION_STORAGE_KEYS.includes(change.key) || keys.has(change.key)) throw new Error('Invalid or repeated sidebar storage key')
+    keys.add(change.key)
+    for (const field of ['before', 'after']) {
+      if (change[field] !== null && typeof change[field] !== 'string') throw new Error('Invalid sidebar change')
+      if (change[field] !== null) sectionJson(change[field])
+    }
+    if (change.key === 'dframe-store') for (const field of ['before', 'after']) {
+      if (change[field] === null) throw new Error('A plan cannot remove the Claude sidebar store')
+      const value = sectionJson(change[field])
+      if (value.version !== 1 || !sectionObject(value.state)) throw new Error('Unsupported Claude sidebar store version')
+      validateSectionLayout(value.state)
+    }
+    if (change.key !== 'dframe-store') for (const field of ['before', 'after']) {
+      if (change[field] !== null) validateSectionLayout({ [change.key === 'dframe-group-scopes' ? 'customGroupsByScope' : 'codeSidebarByScope']: sectionJson(change[field]) })
+    }
+  }
+  return plan
+}
+
+export function applySectionPlan(storage, origin, plan, receiptKey, undo = false) {
+  validateSectionPlan(plan)
+  if (typeof receiptKey !== 'string' || !receiptKey || SECTION_STORAGE_KEYS.includes(receiptKey)) throw new Error('Invalid layout receipt key')
+  if (origin !== plan.origin) throw new Error('Wrong application origin; nothing changed')
+  if (!plan.changes.length) return { changed: 0 }
+  const raw = storage.getItem(receiptKey)
+  let receipt = raw === null ? null : sectionJson(raw)
+  if (receipt && (JSON.stringify(receipt.plan) !== JSON.stringify(plan) || !['pending', 'applied', 'undone'].includes(receipt.status))) throw new Error('Invalid layout receipt; nothing changed')
+  if (undo && (!receipt || receipt.status === 'undone')) throw new Error('No pending or applied layout to undo')
+  const alreadyApplied = !undo && receipt?.status === 'applied'
+  for (const change of plan.changes) {
+    const current = storage.getItem(change.key)
+    const expected = undo || alreadyApplied ? change.after : change.before
+    if (current !== expected && !(receipt?.status === 'pending' && (current === change.before || current === change.after))) throw new Error(`Sidebar changed since preview: ${change.key}; nothing changed`)
+  }
+  if (alreadyApplied) return { changed: 0, alreadyApplied: true }
+  const status = undo ? 'undone' : 'applied'
+  receipt = { plan, status: 'pending' }
+  const saved = JSON.stringify(receipt)
+  storage.setItem(receiptKey, saved)
+  if (storage.getItem(receiptKey) !== saved) throw new Error('Could not save layout receipt; nothing changed')
+  for (const change of plan.changes) {
+    const value = undo ? change.before : change.after
+    if (value === null) storage.removeItem(change.key)
+    else storage.setItem(change.key, value)
+    if (storage.getItem(change.key) !== value) throw new Error('Layout write did not verify; retain the plan and run its undo script')
+  }
+  for (const change of plan.changes) if (storage.getItem(change.key) !== (undo ? change.before : change.after)) throw new Error('Layout changed during restore; retain the plan and inspect the pending receipt')
+  const completed = JSON.stringify({ plan, status })
+  storage.setItem(receiptKey, completed)
+  if (storage.getItem(receiptKey) !== completed) throw new Error('Layout receipt did not verify; retain the plan and inspect the pending receipt')
+  return { changed: plan.changes.length, status, reloadRequired: true }
+}
+
+const sectionBrowserPrelude = () => [
+  `const SECTION_STORAGE_KEYS = ${JSON.stringify(SECTION_STORAGE_KEYS)};`,
+  `const sectionObject = ${sectionObject.toString()};`,
+  `const sectionJson = ${sectionJson.toString()};`,
+  validateSectionLayout.toString(), validateSectionSnapshot.toString(), validateSectionPlan.toString()
+].join('\n')
+
+export function sectionBackupScript() {
+  return `(() => {\n${sectionBrowserPrelude()}\n${sectionSnapshot.toString()}\nconst snapshot = sectionSnapshot(localStorage, location.origin);\nconst url = URL.createObjectURL(new Blob([JSON.stringify(snapshot, null, 2)], { type: 'application/json' }));\nconst anchor = document.createElement('a'); anchor.href = url; anchor.download = 'claude-sections-backup.json'; anchor.click();\nsetTimeout(() => URL.revokeObjectURL(url), 1000);\nreturn { exported: true, stores: Object.keys(snapshot.stores) };\n})()\n`
+}
+
+export function sectionRestoreScript(plan, undo = false) {
+  validateSectionPlan(plan)
+  const receiptKey = `claude-transplant-sections-receipt:${sha(JSON.stringify(plan))}`
+  return `(() => {\n${sectionBrowserPrelude()}\n${applySectionPlan.toString()}\nconst result = applySectionPlan(localStorage, location.origin, ${JSON.stringify(plan)}, ${JSON.stringify(receiptKey)}, ${undo});\nif (result.reloadRequired) location.reload();\nreturn result;\n})()\n`
+}
+
+export async function sectionsCommand(argv) {
+  const [command, ...flags] = argv, args = {}
+  const allowed = {
+    'backup-script': [],
+    'plan': ['source', 'current', 'from-scope', 'to-scope', 'mapping'],
+    'apply-script': ['plan'],
+    'undo-script': ['plan']
+  }
+  const help = 'claude-transplant sections backup-script\nclaude-transplant sections plan --source backup.json --current current.json [--from-scope account/org --to-scope account/org --mapping sessions.json]\nclaude-transplant sections apply-script --plan plan.json\nclaude-transplant sections undo-script --plan plan.json\nAll output goes to stdout. No command reads or writes Claude data. Run generated scripts in the Claude application frame; close other Claude windows and pause activity first.\n'
+  if (command === '--help' || command === undefined) return help
+  if (!Object.hasOwn(allowed, command)) throw new Error('Unknown sections command')
+  for (let i = 0; i < flags.length; i += 2) {
+    const flag = flags[i].slice(2), value = flags[i + 1]
+    if (!flags[i].startsWith('--') || !allowed[command].includes(flag) || !value || value.startsWith('--') || Object.hasOwn(args, flag)) throw new Error('Invalid sections arguments')
+    args[flag] = value
+  }
+  const load = async flag => {
+    if (!args[flag]) throw new Error(`--${flag} is required`)
+    const handle = await open(args[flag], constants.O_RDONLY | constants.O_NONBLOCK)
+    try {
+      const info = await handle.stat()
+      if (!info.isFile() || info.size > 16 * 1024 * 1024) throw new Error('Sections input must be a regular JSON file under 16 MiB')
+      return JSON.parse(await handle.readFile('utf8'))
+    } finally { await handle.close() }
+  }
+  if (command === 'backup-script') return sectionBackupScript()
+  if (command === 'plan') {
+    const source = await load('source'), current = await load('current')
+    const mapping = args.mapping ? await load('mapping') : undefined
+    return `${JSON.stringify(sectionPlan(source, current, { fromScope: args['from-scope'], toScope: args['to-scope'], mapping }), null, 2)}\n`
+  }
+  return sectionRestoreScript(await load('plan'), command === 'undo-script')
+}
+
 function parse(argv) {
   const args = { from: [], to: null, cmd: null, dry: false, cloud: false, json: false, help: false, version: false, remove: false, snapshot: null, restartApproved: null, moveOnly: false, leaveChecks: [] }
   const value = (i) => { if (argv[i] === undefined || argv[i].startsWith('-')) throw new Error(`${argv[i - 1]} needs a value`); return argv[i] }
@@ -5337,6 +5585,7 @@ function parse(argv) {
 }
 
 async function main(argv) {
+  if (argv[0] === 'sections') return process.stdout.write(await sectionsCommand(argv.slice(1)))
   const requestedAt = new Date().toISOString()
   const args = parse(argv)
   if (args.help) return process.stdout.write(HELP)
