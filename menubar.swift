@@ -44,6 +44,7 @@ struct Config: Decodable {
     let node: String
     let script: String
     var nodeArgs: [String]? = nil
+    var disableUpstreamUpdates: Bool? = nil
     func arguments(_ args: [String]) -> [String] { (nodeArgs ?? []) + [script] + args }
 }
 
@@ -113,6 +114,7 @@ struct Event: Decodable {
     let error: String?
     let changed: [MetadataChange]?
     let plan: Bool?
+    let sidebar: Bool?
     let token: String?
     let kind: String?
     let resume: Bool?
@@ -178,18 +180,20 @@ struct RestartPrompt {
     var isUndo: Bool { plan.kind == "undo" || plan.undoRecovery == true }
     var title: String {
         if isUndo { return "Restart Claude to finish Undo?" }
+        if plan.kind == "sidebar" { return "Restart Claude to restore sidebar sections?" }
         if plan.kind == "refresh" { return "Restart Claude?" }
         if let count = plan.heldCount, count > 0 {
             return "Restart Claude to move \(count)\((plan.moved ?? 0) > 0 ? " more" : "") \(count == 1 ? "session" : "sessions")?"
         }
         return "Restart Claude to finish the move?"
     }
-    var confirm: String { isUndo ? "Restart and undo" : plan.kind == "refresh" ? "Restart Claude" : plan.kind == "recover" ? "Restart and finish" : "Restart and move" }
+    var confirm: String { isUndo ? "Restart and undo" : plan.kind == "refresh" ? "Restart Claude" : plan.kind == "recover" ? "Restart and finish" : plan.kind == "sidebar" ? "Restart and restore sections" : "Restart and move" }
     var body: String {
         var seen = Set<String>()
         let names = (plan.affected ?? []).filter { seen.insert($0.recordId ?? "pid/\($0.pid)").inserted }.map { $0.title ?? "An open Claude chat" }
-        let work = isUndo ? "finish Undo" : plan.kind == "refresh" ? "refresh the sidebar" : "continue the move"
-        return "Claude will close, including Chat, Cowork and background commands, and stay closed while Claude Transplant finishes. It will \(work), then try to reopen Claude.\n\nThese open chats will stop:\n" + (names.isEmpty ? "No Code chats are open." : names.joined(separator: "\n")) + "\n\nIf Claude shows a quit confirmation, answer it to continue."
+        let work = isUndo ? "finish Undo" : plan.kind == "sidebar" ? "restore sidebar sections" : plan.kind == "refresh" ? "refresh the sidebar" : "continue the move"
+        let sections = plan.sidebar == true ? " Sidebar sections will be preserved while Claude is closed." : ""
+        return "Claude will close, including Chat, Cowork and background commands, and stay closed while Claude Transplant finishes. It will \(work), then try to reopen Claude.\(sections)\n\nThese open chats will stop:\n" + (names.isEmpty ? "No Code chats are open." : names.joined(separator: "\n")) + "\n\nIf Claude shows a quit confirmation, answer it to continue."
     }
     func alert() -> NSAlert {
         let alert = NSAlert()
@@ -198,7 +202,7 @@ struct RestartPrompt {
         alert.messageText = title
         alert.informativeText = body
         alert.addButton(withTitle: confirm)
-        if plan.kind == "move" { alert.addButton(withTitle: "Move the others only") }
+        if plan.kind == "move" && plan.sidebar != true { alert.addButton(withTitle: "Move the others only") }
         alert.addButton(withTitle: "Cancel")
         alert.showsSuppressionButton = true
         alert.suppressionButton?.title = "Don't ask again"
@@ -420,9 +424,10 @@ final class Model: ObservableObject {
             (canUpdate, "Update to \(newer ?? "")", update)]
         return all.filter { $0.0 }.map { ($0.1, $0.2) }
     }
-    private var canUpdate: Bool { newer != nil && canMutate && pendingAccounts.isEmpty && !directActions }
+    private var canUpdate: Bool { config?.disableUpstreamUpdates != true && newer != nil && canMutate && pendingAccounts.isEmpty && !directActions }
 
     func checkForUpdate() {
+        if config?.disableUpstreamUpdates == true { newer = nil; return }
         latest { [weak self] version in
             guard let self, let version else { return }
             newer = version.wholeMatch(of: #/[0-9]+\.[0-9]+\.[0-9]+/#) != nil && Model.version.map({ version.compare($0, options: .numeric) == .orderedDescending }) == true ? version : nil
@@ -451,6 +456,7 @@ final class Model: ObservableObject {
     var pendingReady: Bool { canMutate && pendingAccounts.contains { ["finish", "restart"].contains($0.pendingAction ?? ($0.pending == "local" || $0.pending == "recovery" || $0.pending == "undo" && $0.signedIn == true ? "finish" : "wait")) } && (config != nil || demo) }
     var pendingButtonTitle: String {
         if reviewRestart { return restartReviewTitle }
+        if pendingAccounts.contains(where: { $0.pendingState == "sidebar" }) { return pendingAccounts.contains(where: { $0.pendingAction == "restart" }) ? "Restart Claude and restore sections" : "Restore sections" }
         if pendingAccounts.contains(where: { $0.pendingAction == "restart" }) {
             let count = pendingAccounts.filter { $0.pending == "local" }.compactMap(\.pendingCount).reduce(0, +)
             return count > 0 ? "Restart Claude and move \(count)" : pendingAccounts.contains(where: { $0.pending == "local" }) ? "Restart Claude and move" : "Restart Claude and finish cleanup"
@@ -482,6 +488,7 @@ final class Model: ObservableObject {
             return account.pendingAction == "finish" ? "Press Finish undo." : signIn(".")
         }
         switch account.pendingState {
+        case "sidebar": return "Sidebar sections still need restoration. Finish this step before another move."
         case "interrupted": return "The last move was interrupted. Finish it to continue."
         case "login": return account.signedIn == true ? "Waiting for Claude to finish signing in." + retry : signIn(" to continue.")
         case "memory": return "Waiting for memory to verify history." + retry
@@ -984,7 +991,7 @@ final class Model: ObservableObject {
             begin(resetProgress: false)
             approvalAttempted = true
             runOperation(operationArgs + ["--restart-approved", token], remember: false)
-        } else if plan.kind == "move", response == .alertSecondButtonReturn {
+        } else if plan.kind == "move", plan.sidebar != true, response == .alertSecondButtonReturn {
             begin(resetProgress: false)
             runOperation(operationArgs + ["--move-only"], remember: false)
         } else {

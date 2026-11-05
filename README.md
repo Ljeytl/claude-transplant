@@ -27,7 +27,7 @@ Open the panel from the menu bar, check the accounts to take from, pick the one 
 
 Switch accounts in Claude Desktop and the Code sidebar goes empty. The session history is not lost. Desktop lists each Claude Code session under the account and organization that created it, so a personal plan, a Team seat, or a second Max subscription each sees only its own. This tool moves that history to the account you are using.
 
-- Moves local Desktop session records to another account. Transcripts and sidecars stay on disk, sessions keep their ids, nothing is copied, and `undo` reverses the whole move.
+- Moves local Desktop session records to another account. Transcripts and sidecars stay in place, sessions keep their ids, Code sidebar layout follows the moved records, and `undo` reverses the move.
 - Sessions with a running Desktop worker wait until you approve a restart, or stay behind with Move only the rest.
 - `--cloud` also archives the source account's Remote Control copies once the local session verifies.
 - macOS only. Unofficial, not affiliated with Anthropic.
@@ -45,7 +45,19 @@ Where it fits next to the other tools people find for this problem:
 
 `sections` exports and restores Claude Desktop sidebar layouts through generated JavaScript. It preserves custom names, section order, conversation membership and member order, empty groups, pins, and the stored display settings, including collapsed state, sorting, and visibility. The backup contains sidebar settings, identifiers, and any paths in those settings; it contains no conversation transcripts. Treat it as private.
 
-This is a manual developer-console workflow. The menubar Move operation does not include section preservation. Schema inspection used Claude Desktop 4.16336.0; automated checks use synthetic storage and browser-script execution. A restore in a running Claude Desktop application is **unverified**.
+Code sidebar sections follow the sessions moved by the normal CLI and menubar Move operation. The tool reads Claude's supported Chromium localStorage database while Desktop is closed, derives the destination assignments from the source records actually retired by the move, and applies the layout in an atomic database batch before reopening Desktop. If Desktop is running, the existing restart approval covers this step; records stay in place until shutdown is confirmed. Move only the rest is unavailable for a move that needs sidebar preservation.
+
+Existing destination sections keep their order. New source sections are inserted in source order before the destination's ungrouped Sessions section, with member ordering and display settings retained. An otherwise empty destination takes the source section ordering, including its built-in sections. Conflicting section identifiers or existing assignments are refused before session records move. Source layout records are retained. Routine assignments follow only complete moved routine families. Regular Chat and Cowork conversations and their source organization are unchanged.
+
+A private sidebar recovery artifact accompanies the move receipt. Finish resolves an interrupted record/layout operation before another move can start. Undo restores both records and affected layout settings, refuses later edits to those settings, and retains unrelated preference changes such as font or sidebar width. Do not remove sidebar recovery files while the corresponding move receipt is still needed. Database access refuses a running app, an occupied lock, unsupported schemas, duplicate key encodings, and linked database directories.
+
+From a checkout, run `npm ci` before `node transplant.js menubar`. The installer bundles the pinned sidebar storage runtime into the menubar app, so the installed app does not depend on the checkout or an npm cache directory. This fork disables the upstream npm update button to avoid replacing the section-preservation build with an upstream release. Update by checking out the desired fork revision, running `npm ci`, and rerunning `node transplant.js menubar`.
+
+Schema inspection used Claude Desktop 4.16336.0. Automated coverage uses disposable Chromium-format databases, real session-record transfers, mocked app control, independent CLI processes, and the production menubar model. A restore in a running Claude Desktop application is **unverified**. Other localStorage database formats and future Claude layout schemas are unsupported.
+
+### Manual backups and reviewed restores
+
+The `sections` commands below retain the explicit developer-console workflow for backing up or restoring both Code and regular Chat layout data. They do not move conversation transcripts. Keep backups and recovery artifacts private; they may contain section names, identifiers, and paths.
 
 1. Generate the backup script:
 
@@ -104,10 +116,11 @@ From this repo instead of npm: `npx github:vitaliyhayda/claude-transplant` (appe
 
 - When the active account is known, TO defaults to the most recently used other account and every other account starts as a source. Accounts with no sessions and no email stay hidden. Uncheck accounts to leave behind, Reset clears both columns.
 - The last move's result stays until the next move or Reset, even after a restart.
-- Open chats offer Restart Claude and move, and Finish the move continues pending work. Small links offer Undo last move, Keep moved sessions while work remains, Show restart warnings when they are off, and Update to X when npm has a newer version. When the remaining work can't move, Keep and Undo are buttons.
+- Open chats offer Restart Claude and move, and Finish the move continues pending work. Small links offer Undo last move, Keep moved sessions while work remains, Show restart warnings when they are off, and restart-warning controls. When the remaining work can't move, Keep and Undo are buttons.
 - Held sessions move once their workers stop. Cloud cleanup retries under the signed-in login, and cleanup for another login waits for that sign-in unless Leave old copies and move skips it. While Claude starts, the panel says Waiting for Claude instead of asking you to sign in.
 - Starts at login, shows percent and sessions left while moving, and notifies when done.
-- Bundles its own CLI, so rerun `menubar` after upgrading.
+- Bundles its own CLI and sidebar storage runtime, so rerun `menubar` after upgrading.
+- This fork disables the upstream npm update check and button. Update from the fork checkout and rerun `menubar`.
 - The app binary's `--demo <dir>` renders the frames of the animation above.
 
 ## CLI
@@ -154,12 +167,12 @@ Every command may write the tool's own folder, `~/Library/Application Support/cl
 |---|---|
 | `accounts`, `--dry-run`, `--version`, `keep-local` | nothing, `--dry-run --cloud` also reads Remote Control metadata over the network |
 | `restart` without a token | nothing beyond the recovery above |
-| move, `finish`, `sweep`, `undo` | Desktop session records and scheduled task registries under `claude-code-sessions`, local Remote Control bridge metadata in shared transcripts |
+| move, `finish`, `sweep`, `undo` | Desktop session records and scheduled task registries under `claude-code-sessions`, local Remote Control bridge metadata in shared transcripts, and supported Code sidebar layout keys in Claude localStorage while Desktop is closed |
 | `--restart-approved <token>` | quits and reopens Claude Desktop around the operation |
 | a move with `--cloud`, and `finish`, `sweep`, `undo`, or `restart` while the receipt has pending or staged cloud work | Desktop's claude.ai session read from Keychain in memory, network to `claude.ai` only, Remote Control copies archived or restored there |
 | `menubar`, `menubar --remove` | the app bundle in the tool's folder and a LaunchAgent under `~/Library/LaunchAgents` |
 | Move in the menubar | the same as a move with `--cloud` |
-| Update in the menubar | a version request to `registry.npmjs.org` at launch and every 6 hours, and on click the same as `npx --prefer-online claude-transplant@X menubar` |
+| Update in the menubar | disabled by this fork's installer; legacy configurations retain the upstream npm updater |
 | `menubar --snapshot <png>` | that image file |
 
 Command and flag names are stable. Renames get a deprecation release first.
@@ -282,7 +295,7 @@ The active badge comes from Desktop's own `main.log`, with no Keychain read or n
 - Chat messages and sidecars stay intact. The one transcript write appends Claude Code's own empty Remote Control pointer, so a stale pointer from the old account can't hide the session's title. A destination-owned pointer stays, SSH mirrors are left alone, recovery only appends, and Undo leaves later transcript edits and newer pointers alone. It needs no `--cloud`.
 - A move to another account or organization drops the source account's saved error (`error`, `errorAt`, `priorErrorMark`) from the placed record. The quarantined original keeps it for Undo.
 - Automatic retries cover the receipt's named work only. They never start a restart, store credentials, or create destination bridges.
-- One JavaScript file, no dependencies, Node 22. The menubar is one Swift file.
+- One JavaScript source file, Node 22, with a pinned classic-level runtime for sidebar storage. The menubar is one Swift file.
 
 </details>
 

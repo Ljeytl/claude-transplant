@@ -44,5 +44,8 @@
   "os": [
     "darwin"
   ],
-  "author": "Vitaliy Hayda (https://github.com/vitaliyhayda)"
+  "author": "Vitaliy Hayda (https://github.com/vitaliyhayda)",
+  "dependencies": {
+    "classic-level": "3.0.0"
+  }
 }

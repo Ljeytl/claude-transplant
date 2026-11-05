@@ -10,7 +10,7 @@ import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { sectionSnapshot, sectionPlan, applySectionPlan, sectionBackupScript, sectionRestoreScript, sectionsCommand, accounts, cloudClient, conversation, conversationMatch, executeMove, finishHeld, finishPending, finishWorkflow, idleTimeouts, inventory, keepLocal, layout, learnDesktopLogin, memoryBudget, menubarHeapMiB, move, normalize, parseProcesses, pendingPresentation, readReceipt, receiptSummary, restartPlan, semantic, signedIn, step, sweep, undo, verifyPlaced, withDesktopRestart, writeNew } from './transplant.js'
+import { rebaseSidebarPlan, bundleSidebarRuntime, automaticSectionPlan, openSidebarStore, encodeSidebarString, decodeSidebarString, sectionSnapshot, sectionPlan, applySectionPlan, sectionBackupScript, sectionRestoreScript, sectionsCommand, accounts, cloudClient, conversation, conversationMatch, executeMove, finishHeld, finishPending, finishWorkflow, idleTimeouts, inventory, keepLocal, layout, learnDesktopLogin, memoryBudget, menubarHeapMiB, move, normalize, parseProcesses, pendingPresentation, readReceipt, receiptSummary, restartPlan, semantic, signedIn, step, sweep, undo, verifyPlaced, withDesktopRestart, writeNew } from './transplant.js'
 import { scan, TORN_RECORD_LIMIT, transcriptRecords } from './transplant.js'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
@@ -12761,4 +12761,530 @@ test('sections reject malformed layout tables before generating or applying a re
   assert.throws(() => applySectionPlan(memory, source.origin, plan, 'receipt'), /Unsupported/)
   assert.equal(memory.getItem('receipt'), null)
   assert.equal(memory.getItem('dframe-store'), current.stores['dframe-store'])
+})
+
+const fixtureVarint = number => {
+  let value = BigInt(number), out = []
+  do { out.push(Number(value & 127n) | (value > 127n ? 128 : 0)); value >>= 7n } while (value)
+  return Buffer.from(out)
+}
+const nativeSidebarFixture = async (state = {}, extra = []) => {
+  const { ClassicLevel } = await import('classic-level')
+  const root = await fs.realpath(await mkdtemp(path.join(os.tmpdir(), 'ct-sidebar-native-')))
+  const paths = { ...layout(root), sidebar: path.join(root, 'leveldb') }
+  const key = name => Buffer.concat([Buffer.from('_https://claude.ai\0'), encodeSidebarString(name)])
+  const db = new ClassicLevel(paths.sidebar, { keyEncoding: 'buffer', valueEncoding: 'buffer' })
+  const value = encodeSidebarString(sectionStore(state))
+  const operations = [{ type: 'put', key: key('dframe-store'), value }, ...extra]
+  const size = operations.filter(row => row.key.subarray(0, 19).toString() === '_https://claude.ai\0').reduce((sum, row) => sum + row.key.length - Buffer.byteLength('_https://claude.ai\0') + row.value.length, 0)
+  await db.batch([...operations, { type: 'put', key: Buffer.from('VERSION'), value: Buffer.from('1') }, { type: 'put', key: Buffer.from('META:https://claude.ai'), value: Buffer.concat([Buffer.from([8, 1, 16]), fixtureVarint(size)]) }])
+  await db.close()
+  return { root, paths, key, size, open: () => new ClassicLevel(paths.sidebar, { keyEncoding: 'buffer', valueEncoding: 'buffer', createIfMissing: false }), close: () => fs.rm(root, { recursive: true, force: true }) }
+}
+
+test('sidebar native codecs preserve Latin-1, emoji, and unpaired UTF-16 code units', () => {
+  for (const value of ['', 'hello', 'café', 'Later 🧪', '\ud800', '\u0000']) assert.equal(decodeSidebarString(encodeSidebarString(value)), value)
+  assert.equal(encodeSidebarString('café')[0], 1)
+  assert.equal(encodeSidebarString('🧪')[0], 0)
+  for (const bytes of [Buffer.from([]), Buffer.from([2, 1]), Buffer.from([0, 1])]) assert.throws(() => decodeSidebarString(bytes), /encoding/)
+})
+
+test('sidebar native store applies and undoes an atomic layout batch without touching other origins', async () => {
+  const foreignKey = Buffer.from('_https://example.test\0\x01private'), foreignValue = Buffer.from('untouched')
+  const f = await nativeSidebarFixture({}, [{ type: 'put', key: foreignKey, value: foreignValue }])
+  let store
+  try {
+    store = await openSidebarStore(f.paths, { inspect: () => [], timestamp: () => 0 })
+    const before = await store.snapshot(), source = sectionFixture(sectionLayout()), plan = sectionPlan(source, before)
+    await store.preview(plan)
+    assert.equal((await store.apply(plan)).changed, 1)
+    assert.deepEqual(JSON.parse((await store.snapshot()).stores['dframe-store']), JSON.parse(source.stores['dframe-store']))
+    assert.equal((await store.apply(plan, { recover: true })).changed, 0)
+    await store.close(); store = null
+    const db = f.open()
+    assert.deepEqual(await db.get(foreignKey), foreignValue)
+    const raw = await db.get(f.key('dframe-store')), meta = await db.get(Buffer.from('META:https://claude.ai'))
+    const expectedSize = encodeSidebarString('dframe-store').length + raw.length
+    assert(meta.subarray(-fixtureVarint(expectedSize).length).equals(fixtureVarint(expectedSize)))
+    await db.close()
+    store = await openSidebarStore(f.paths, { inspect: () => [] })
+    await store.apply(plan, { undo: true })
+    assert.deepEqual(await store.snapshot(), before)
+  } finally { await store?.close(); await f.close() }
+})
+
+test('sidebar native store refuses running apps, database locks and unfamiliar schemas', async () => {
+  const f = await nativeSidebarFixture({})
+  let store
+  try {
+    await assert.rejects(openSidebarStore(f.paths, { inspect: () => [{ executable: '/Applications/Claude.app/Contents/MacOS/Claude' }] }), error => error.code === 'SIDEBAR_RESTART_REQUIRED')
+    const db = f.open(); await db.open()
+    await assert.rejects(openSidebarStore(f.paths, { inspect: () => [] }), /locked|lock|LOCK/)
+    await db.put(Buffer.from('VERSION'), Buffer.from('2')); await db.close()
+    await assert.rejects(openSidebarStore(f.paths, { inspect: () => [] }), /version/)
+    const reopened = f.open(); await reopened.put(Buffer.from('VERSION'), Buffer.from('1')); await reopened.close()
+    store = await openSidebarStore(f.paths, { inspect: () => [] })
+    const before = await store.snapshot(), plan = sectionPlan(sectionFixture(sectionLayout()), before)
+    await store.apply(plan)
+    await assert.rejects(store.apply(plan), error => error.code === 'SIDEBAR_CHANGED')
+  } finally { await store?.close(); await f.close() }
+})
+
+test('sidebar native store rejects malformed metadata, duplicate key encodings and symlinked profiles', async () => {
+  const f = await nativeSidebarFixture({})
+  let store
+  try {
+    const db = f.open()
+    await db.put(Buffer.from('META:https://claude.ai'), Buffer.from([8, 1, 18, 1, 0])); await db.close()
+    store = await openSidebarStore(f.paths, { inspect: () => [] })
+    const before = await store.snapshot(), plan = sectionPlan(sectionFixture(sectionLayout()), before)
+    await assert.rejects(store.preview(plan), /metadata schema/)
+    assert.deepEqual(await store.snapshot(), before)
+    await store.close(); store = null
+    const duplicate = f.open()
+    await duplicate.put(Buffer.concat([Buffer.from('_https://claude.ai\0\0'), Buffer.from('dframe-store', 'utf16le')]), encodeSidebarString(sectionStore({})))
+    await duplicate.close()
+    store = await openSidebarStore(f.paths, { inspect: () => [] })
+    await assert.rejects(store.snapshot(), /Duplicate Chromium/)
+    await store.close(); store = null
+    const alias = path.join(f.root, 'alias'); await symlink(f.paths.sidebar, alias)
+    await assert.rejects(openSidebarStore({ ...f.paths, sidebar: alias }, { inspect: () => [] }), /real directory/)
+  } finally { await store?.close(); await f.close() }
+})
+
+test('sidebar automatic mapping preserves Code section and member order while leaving Chat organization at its source', () => {
+  const snapshot = sectionFixture(sectionLayout()), before = JSON.stringify(snapshot)
+  const entries = [{ scope: 'account/org', from: 'code:one', to: 'code:one' }, { scope: 'account/org', from: 'code:two', to: 'code:new-two' }]
+  const plan = automaticSectionPlan(snapshot, ['account/org'], 'destination/org', entries)
+  const state = JSON.parse(plan.changes.find(change => change.key === 'dframe-store').after).state
+  assert.equal(JSON.stringify(snapshot), before)
+  assert.deepEqual(state.customGroupsByScope['account/org'], sectionLayout().customGroupsByScope['account/org'])
+  const target = state.customGroupsByScope['destination/org']
+  assert.deepEqual(target.groups.map(group => group.id), ['later', 'now'])
+  assert.deepEqual(target.assignments, { 'code:one': 'now', 'code:new-two': 'later' })
+  assert.deepEqual(target.orderedGroups, ['later', 'now'])
+  assert.equal(JSON.stringify(target).includes('chat:three'), false)
+  const sections = state.codeSidebarByScope['destination/org'].sections
+  assert.deepEqual(sections.map(section => section.id), ['pinned', 'later', 'now', 'sessions'])
+  assert.deepEqual(sections[1].members, ['code:new-two'])
+  assert.equal(sections[1].collapsed, true)
+  assert.equal(sections[1].ascending, true)
+})
+
+test('sidebar automatic mapping merges existing destination sections and refuses identity or assignment conflicts', () => {
+  const state = sectionLayout()
+  state.customGroupsByScope['destination/org'] = { groups: [{ id: 'existing', name: 'Existing', mode: 'code' }], assignments: { 'code:existing': 'existing' }, order: { existing: ['code:existing'] } }
+  state.codeSidebarByScope['destination/org'] = { sections: [{ id: 'pinned', kind: 'pinned' }, { id: 'existing', kind: 'manual', members: ['code:existing'] }, { id: 'sessions', kind: 'sessions' }] }
+  const entries = [{ scope: 'account/org', from: 'code:one', to: 'code:one' }]
+  const plan = automaticSectionPlan(sectionFixture(state), ['account/org'], 'destination/org', entries)
+  const after = JSON.parse(plan.changes[0].after).state
+  assert.deepEqual(after.codeSidebarByScope['destination/org'].sections.map(section => section.id), ['pinned', 'existing', 'later', 'now', 'sessions'])
+  assert.deepEqual(after.customGroupsByScope['destination/org'].order.existing, ['code:existing'])
+  state.customGroupsByScope['destination/org'].assignments['code:one'] = 'existing'
+  assert.throws(() => automaticSectionPlan(sectionFixture(state), ['account/org'], 'destination/org', entries), error => error.code === 'SIDEBAR_CONFLICT')
+  delete state.customGroupsByScope['destination/org'].assignments['code:one']
+  state.customGroupsByScope['destination/org'].groups.push({ id: 'now', name: 'Changed', mode: 'code' })
+  assert.throws(() => automaticSectionPlan(sectionFixture(state), ['account/org'], 'destination/org', entries), error => error.code === 'SIDEBAR_CONFLICT')
+})
+
+test('sidebar automatic mapping preserves empty Code groups, legacy mirrors and routine assignments', () => {
+  const state = sectionLayout()
+  state.customGroupsByScope['account/org'].groups.push({ id: 'empty-code', name: 'Empty Code', mode: 'code' })
+  state.customGroupsByScope['account/org'].assignments['scheduled-task:routine'] = 'now'
+  const snapshot = sectionFixture({}, { 'dframe-group-scopes': JSON.stringify(state.customGroupsByScope), 'dframe-code-sections': JSON.stringify(state.codeSidebarByScope) })
+  const entries = [{ scope: 'account/org', from: 'scheduled-task:routine', to: 'scheduled-task:routine' }]
+  const plan = automaticSectionPlan(snapshot, ['account/org'], 'destination/org', entries)
+  const groups = JSON.parse(plan.changes.find(change => change.key === 'dframe-group-scopes').after)['destination/org']
+  assert(groups.groups.some(group => group.id === 'empty-code'))
+  assert.equal(groups.assignments['scheduled-task:routine'], 'now')
+  assert.deepEqual(groups.order.now, ['scheduled-task:routine'])
+  assert.deepEqual(automaticSectionPlan(snapshot, ['account/org'], 'destination/org', []).changes, [])
+})
+
+async function sidebarMoveFixture() {
+  const h = await home()
+  await h.write(SOURCE, [entry('user', 1, null, SOURCE)])
+  await h.record('P', SOURCE, rehomeRecord())
+  const scope = `${h.acct.P}/${h.org.P}`, destination = `${h.acct.T}/${h.org.T}`
+  const state = JSON.parse(JSON.stringify(sectionLayout()).replaceAll('account/org', scope).replaceAll('code:one', `code:local_${SOURCE}`))
+  const f = await nativeSidebarFixture(state)
+  await mkdir(path.dirname(h.paths.sidebar), { recursive: true })
+  await rename(f.paths.sidebar, h.paths.sidebar)
+  f.paths.sidebar = h.paths.sidebar
+  const all = await accounts(h.paths)
+  return { ...h, f, scope, destination, from: all.find(account => account.account === h.acct.P), to: all.find(account => account.account === h.acct.T), state,
+    close: async () => { await f.close(); await fs.rm(h.root, { recursive: true, force: true }) } }
+}
+
+const readFixtureSidebar = async h => {
+  const store = await openSidebarStore(h.paths, { inspect: () => [] })
+  try { return await store.snapshot() } finally { await store.close() }
+}
+
+test('sidebar Move preserves real section storage automatically and Undo restores records and layout together', async () => {
+  const h = await sidebarMoveFixture()
+  try {
+    const before = await readFixtureSidebar(h)
+    const result = await executeMove([h.from], h.to, h.paths, { processes: [] })
+    assert.equal(result.ok, true, result.reason ?? JSON.stringify(result))
+    assert.equal(result.receipt.sidebar.status, 'applied')
+    assert.equal(await existsFixture(path.join(h.to.dir, `local_${SOURCE}.json`)), true)
+    assert.equal(await existsFixture(path.join(h.from.dir, `local_${SOURCE}.json`)), false)
+    const state = JSON.parse((await readFixtureSidebar(h)).stores['dframe-store']).state
+    assert.equal(state.customGroupsByScope[h.destination].assignments[`code:local_${SOURCE}`], 'now')
+    assert.deepEqual(state.customGroupsByScope[h.scope], h.state.customGroupsByScope[h.scope])
+    assert.equal(state.customGroupsByScope[h.destination].groups.some(group => group.mode === 'chat'), false)
+    assert.deepEqual(state.codeSidebarByScope[h.destination].sections.map(section => section.id), ['pinned', 'later', 'now', 'sessions'])
+    const undone = await undo(h.paths, { processes: [] })
+    assert(undone.dest, JSON.stringify(undone))
+    assert.equal(undone.receipt.sidebar.status, 'undone')
+    assert.deepEqual(await readFixtureSidebar(h), before)
+    assert.equal(await existsFixture(path.join(h.from.dir, `local_${SOURCE}.json`)), true)
+    assert.equal(await existsFixture(path.join(h.to.dir, `local_${SOURCE}.json`)), false)
+  } finally { await h.close() }
+})
+
+const existsFixture = file => stat(file).then(() => true, () => false)
+
+test('sidebar Move requires explicit restart approval even for cold sessions and never moves them before shutdown', async () => {
+  const h = await sidebarMoveFixture()
+  let rows = [desktopFixture()[0]], time = 0
+  const commands = []
+  const io = { inspect: () => rows, now: () => time, wait: async ms => { time += ms }, command: async file => {
+    commands.push(path.basename(file))
+    rows = file.endsWith('osascript') ? [] : [{ ...desktopFixture()[0], pid: 800, desktopPid: 800, started: 'reopened' }]
+    return { status: 0 }
+  } }
+  try {
+    const sourceFile = path.join(h.from.dir, `local_${SOURCE}.json`), before = await readFile(sourceFile)
+    const proposed = await executeMove([h.from], h.to, h.paths, { io })
+    assert.equal(proposed.plan.sidebar, true)
+    assert.equal(proposed.plan.held.length, 1)
+    assert.deepEqual(commands, [])
+    assert.deepEqual(await readFile(sourceFile), before)
+    const refused = await executeMove([h.from], h.to, h.paths, { io, moveOnly: true })
+    assert.equal(refused.code, 'SIDEBAR_RESTART_REQUIRED')
+    assert.deepEqual(await readFile(sourceFile), before)
+    const moved = await executeMove([h.from], h.to, h.paths, { io, approve: proposed.plan.token })
+    assert.equal(moved.ok, true, moved.reason ?? JSON.stringify(moved))
+    assert.equal(moved.receipt.sidebar.status, 'applied')
+    assert.deepEqual(commands, ['osascript', 'open'])
+    const undoPlan = await undo(h.paths, { io })
+    assert.equal(undoPlan.plan.kind, 'undo')
+    const undone = await undo(h.paths, { io, approve: undoPlan.plan.token })
+    assert(undone.dest, JSON.stringify(undone))
+    assert.deepEqual(commands, ['osascript', 'open', 'osascript', 'open'])
+  } finally { await h.close() }
+})
+
+test('sidebar Move preflight rejects destination layout conflicts before moving any session record', async () => {
+  const h = await sidebarMoveFixture()
+  try {
+    const db = h.f.open(), current = JSON.parse(decodeSidebarString(await db.get(h.f.key('dframe-store'))))
+    current.state.customGroupsByScope[h.destination] = { groups: [{ id: 'now', name: 'Different name', mode: 'code' }], assignments: {}, order: {} }
+    await db.put(h.f.key('dframe-store'), encodeSidebarString(JSON.stringify(current))); await db.close()
+    const before = await readFile(path.join(h.from.dir, `local_${SOURCE}.json`))
+    await assert.rejects(executeMove([h.from], h.to, h.paths, { processes: [] }), error => error.code === 'SIDEBAR_CONFLICT')
+    assert.deepEqual(await readFile(path.join(h.from.dir, `local_${SOURCE}.json`)), before)
+    assert.equal(await existsFixture(path.join(h.to.dir, `local_${SOURCE}.json`)), false)
+    assert.equal(await existsFixture(path.join(h.paths.state, 'sidebar-pending.json')), false)
+  } finally { await h.close() }
+})
+
+async function interruptedSidebarMove(status) {
+  const h = await sidebarMoveFixture(), nativeWrite = fs.writeFile
+  let fail = true
+  fs.writeFile = async (file, data, ...args) => {
+    if (fail && String(file).includes('.sidebar.json.') && typeof data === 'string' && JSON.parse(data).status === status) { fail = false; throw new Error('synthetic sidebar interruption') }
+    return nativeWrite(file, data, ...args)
+  }
+  syncBuiltinESMExports()
+  try { await assert.rejects(executeMove([h.from], h.to, h.paths, { processes: [] }), /synthetic sidebar interruption/) }
+  finally { fs.writeFile = nativeWrite; syncBuiltinESMExports() }
+  return h
+}
+
+test('sidebar Finish recovers a committed database batch whose receipt acknowledgment was interrupted', async () => {
+  const h = await interruptedSidebarMove('applied')
+  try {
+    assert.equal(await existsFixture(path.join(h.to.dir, `local_${SOURCE}.json`)), true)
+    const before = await readFixtureSidebar(h)
+    assert.equal(JSON.parse(before.stores['dframe-store']).state.customGroupsByScope[h.destination].assignments[`code:local_${SOURCE}`], 'now')
+    assert.equal((await sweep(h.paths, { processes: [] })).complete, false)
+    const blocked = await executeMove([h.from], h.to, h.paths, { processes: [] })
+    assert.equal(blocked.deferred.mode, 'sidebar')
+    const finished = await finishWorkflow(h.paths, { processes: [] })
+    assert.equal(finished.ok, true, finished.reason)
+    assert.equal(finished.receipt.sidebar.status, 'applied')
+    assert.deepEqual(await readFixtureSidebar(h), before)
+    assert.equal(await existsFixture(path.join(h.paths.state, 'sidebar-pending.json')), false)
+    assert((await undo(h.paths, { processes: [] })).dest)
+  } finally { await h.close() }
+})
+
+test('sidebar Finish refuses edits made after an interrupted move instead of overwriting them', async () => {
+  const h = await interruptedSidebarMove('ready')
+  try {
+    const db = h.f.open(), raw = decodeSidebarString(await db.get(h.f.key('dframe-store'))), value = JSON.parse(raw)
+    value.state.customGroupsByScope[h.scope].groups[0].name = 'Later edited by user'
+    const edited = JSON.stringify(value)
+    await db.put(h.f.key('dframe-store'), encodeSidebarString(edited)); await db.close()
+    await assert.rejects(finishWorkflow(h.paths, { processes: [] }), error => error.code === 'SIDEBAR_CHANGED')
+    assert.equal((await readFixtureSidebar(h)).stores['dframe-store'], edited)
+    assert.equal(await existsFixture(path.join(h.paths.state, 'sidebar-pending.json')), true)
+  } finally { await h.close() }
+})
+
+test('sidebar Undo resumes layout restoration after session records were already restored', async () => {
+  const h = await sidebarMoveFixture(), { ClassicLevel } = await import('classic-level')
+  const batch = ClassicLevel.prototype.batch
+  let fail = true
+  try {
+    const before = await readFixtureSidebar(h)
+    const moved = await executeMove([h.from], h.to, h.paths, { processes: [] })
+    assert.equal(moved.ok, true)
+    ClassicLevel.prototype.batch = function(operations, ...args) {
+      if (fail && operations.some(row => row.key?.equals(h.f.key('dframe-store')))) { fail = false; return Promise.reject(new Error('synthetic layout undo interruption')) }
+      return batch.call(this, operations, ...args)
+    }
+    await assert.rejects(undo(h.paths, { processes: [] }), /synthetic layout undo interruption/)
+    ClassicLevel.prototype.batch = batch
+    assert.equal(await existsFixture(path.join(h.from.dir, `local_${SOURCE}.json`)), true)
+    assert.equal(await existsFixture(path.join(h.to.dir, `local_${SOURCE}.json`)), false)
+    const finished = await finishWorkflow(h.paths, { processes: [] })
+    assert.equal(finished.ok, true)
+    assert(finished.dest)
+    assert.deepEqual(await readFixtureSidebar(h), before)
+    assert.equal(await existsFixture(path.join(h.paths.state, 'sidebar-pending.json')), false)
+  } finally { ClassicLevel.prototype.batch = batch; await h.close() }
+})
+
+test('sidebar bundled runtime opens a disposable database without the source installation', async () => {
+  const root = await fs.realpath(await mkdtemp(path.join(os.tmpdir(), 'ct-sidebar-runtime-')))
+  try {
+    await writeFile(path.join(root, 'package.json'), JSON.stringify({ type: 'module' }))
+    await bundleSidebarRuntime(root)
+    const script = path.join(root, 'verify.mjs')
+    await writeFile(script, `import { ClassicLevel } from 'classic-level'; const db = new ClassicLevel(new URL('./db', import.meta.url).pathname); await db.put('key', 'value'); if (await db.get('key') !== 'value') throw new Error('runtime mismatch'); await db.close();`)
+    const result = spawnSync(process.execPath, [script], { encoding: 'utf8', cwd: root, env: { ...process.env, HOME: root } })
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(await existsFixture(path.join(root, 'node_modules/classic-level/prebuilds')), true)
+  } finally { await fs.rm(root, { recursive: true, force: true }) }
+})
+
+test('sidebar Undo does not report a completed move recovery as an actual Undo', async () => {
+  const h = await interruptedSidebarMove('ready')
+  try {
+    const result = await undo(h.paths, { processes: [] })
+    assert.equal(result.recoveryRequired, true)
+    assert.equal(result.reconciled.title, 'Sidebar recovery completed')
+    assert.equal(result.dest, undefined)
+    assert.equal(await existsFixture(path.join(h.to.dir, `local_${SOURCE}.json`)), true)
+    assert((await undo(h.paths, { processes: [] })).dest)
+  } finally { await h.close() }
+})
+
+test('sidebar menubar distinguishes section recovery from pending session moves and hides the unsafe move-only choice', async () => {
+  const root = await fs.realpath(await mkdtemp(path.join(os.tmpdir(), 'ct-sidebar-swift-')))
+  try {
+    const source = await swiftFixtureSource() + String.raw`
+@main
+struct SidebarChecks {
+    @MainActor static func main() throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let rows = #"[{"account":"source","org":"org","label":"Example","pending":"sidebar","pendingState":"sidebar","pendingAction":"restart","signedIn":true}]"#
+        let model = Model(demo: try JSONDecoder().decode([Account].self, from: Data(rows.utf8)))
+        precondition(model.pendingReady)
+        precondition(model.pendingButtonTitle == "Restart Claude and restore sections")
+        precondition(model.pendingPrompt.contains("Sidebar sections still need restoration"))
+        let plan = try JSONDecoder().decode(Event.self, from: Data(#"{"kind":"move","sidebar":true,"heldCount":1,"affected":[]}"#.utf8))
+        let prompt = RestartPrompt(plan: plan)
+        precondition(prompt.body.contains("Sidebar sections will be preserved"))
+        precondition(prompt.alert().buttons.map(\.title) == ["Restart and move", "Cancel"])
+        let finish = try JSONDecoder().decode(Event.self, from: Data(#"{"kind":"sidebar","sidebar":true,"affected":[]}"#.utf8))
+        precondition(RestartPrompt(plan: finish).confirm == "Restart and restore sections")
+        let disabled = Model(demo: [])
+        disabled.config = Config(node: "/fixture/node", script: "/fixture/transplant.js")
+        fetches = []
+        disabled.checkForUpdate()
+        precondition(fetches.count == 1)
+        fetches[0]("99.0.0")
+        disabled.config = Config(node: "/fixture/node", script: "/fixture/transplant.js", disableUpstreamUpdates: true)
+        disabled.update()
+        precondition(launches.isEmpty)
+        fetches = []
+        disabled.checkForUpdate()
+        precondition(fetches.isEmpty)
+    }
+}
+`
+    const file = path.join(root, 'sidebar.swift'), binary = path.join(root, 'sidebar')
+    await writeFile(file, source)
+    await promisify(execFile)('swiftc', ['-parse-as-library', file, '-o', binary])
+    await promisify(execFile)(binary, [], { env: { ...process.env, HOME: root } })
+  } finally { await fs.rm(root, { recursive: true, force: true }) }
+})
+
+test('sidebar CLI preserves sections during a normal Move and restores them through Undo', async () => {
+  const h = await sidebarMoveFixture(), setup = processSetup({ list: '', commands: '' })
+  try {
+    const before = await readFixtureSidebar(h)
+    const result = await cli(h.root, ['--from', `${h.from.account} ${h.from.org}`, '--to', `${h.to.account} ${h.to.org}`, '--json'], setup)
+    assert.equal(result.code, 0, result.stderr || result.stdout)
+    assert.equal(lines(result.stdout).find(event => event.done)?.ok, true)
+    assert.equal(JSON.parse((await readFixtureSidebar(h)).stores['dframe-store']).state.customGroupsByScope[h.destination].assignments[`code:local_${SOURCE}`], 'now')
+    const undone = await cli(h.root, ['undo', '--json'], setup)
+    assert.equal(undone.code, 0, undone.stderr || undone.stdout)
+    assert(lines(undone.stdout).some(event => event.undone))
+    assert.deepEqual(await readFixtureSidebar(h), before)
+  } finally { await h.close() }
+})
+
+test('sidebar CLI exposes interrupted layout work as a pending Finish action and recovers it', async () => {
+  const h = await interruptedSidebarMove('applied'), setup = processSetup({ list: '', commands: '' })
+  try {
+    const result = await cli(h.root, ['accounts', '--json'], setup)
+    assert.equal(result.code, 0, result.stderr)
+    const source = JSON.parse(result.stdout).find(account => account.account === h.acct.P)
+    assert.equal(source.pending, 'sidebar')
+    assert.equal(source.pendingState, 'sidebar')
+    assert.equal(source.pendingAction, 'finish')
+    assert.equal(source.receiptDone, null)
+    const finished = await cli(h.root, ['finish', '--json'], setup)
+    assert.equal(finished.code, 0, finished.stderr || finished.stdout)
+    assert(lines(finished.stdout).some(event => event.done && event.ok))
+    assert.equal(await existsFixture(path.join(h.paths.state, 'sidebar-pending.json')), false)
+  } finally { await h.close() }
+})
+
+test('sidebar automatic mapping keeps pinned positions when a richer destination has a different record id', () => {
+  const plan = automaticSectionPlan(sectionFixture(sectionLayout()), ['account/org'], 'destination/org', [{ scope: 'account/org', from: 'code:one', to: 'code:another' }])
+  const state = JSON.parse(plan.changes.find(change => change.key === 'dframe-store').after).state
+  assert.deepEqual(state.navPinnedIds, ['code:one', 'code:another'])
+})
+
+test('sidebar automatic mapping leaves explicit Chat groups untouched even when they contain stale Code assignments', () => {
+  const state = sectionLayout(), source = state.customGroupsByScope['account/org']
+  source.assignments['code:stale'] = 'empty'
+  const plan = automaticSectionPlan(sectionFixture(state), ['account/org'], 'destination/org', [{ scope: 'account/org', from: 'code:stale', to: 'code:stale' }, { scope: 'account/org', from: 'code:one', to: 'code:one' }])
+  const target = JSON.parse(plan.changes[0].after).state.customGroupsByScope['destination/org']
+  assert.equal(target.groups.some(group => group.id === 'empty'), false)
+  assert.equal(Object.hasOwn(target.assignments, 'code:stale'), false)
+})
+
+test('sidebar native store refuses legacy sections whose main layout store is missing', async () => {
+  const f = await nativeSidebarFixture({})
+  let store
+  try {
+    const db = f.open()
+    await db.del(f.key('dframe-store'))
+    await db.put(f.key('dframe-group-scopes'), encodeSidebarString('{}'))
+    await db.close()
+    store = await openSidebarStore(f.paths, { inspect: () => [] })
+    await assert.rejects(store.snapshot(), /main layout store is missing/)
+  } finally { await store?.close(); await f.close() }
+})
+
+test('sidebar automatic Undo preserves unrelated preference edits while refusing affected section edits', async () => {
+  const h = await sidebarMoveFixture()
+  try {
+    const before = await readFixtureSidebar(h)
+    const moved = await executeMove([h.from], h.to, h.paths, { processes: [] })
+    assert.equal(moved.ok, true)
+    const db = h.f.open(), value = JSON.parse(decodeSidebarString(await db.get(h.f.key('dframe-store'))))
+    value.state.interfaceFont = 'system'
+    value.state.sidebarWidth = 411
+    const changed = JSON.stringify(value)
+    const raw = encodeSidebarString(changed), size = encodeSidebarString('dframe-store').length + raw.length
+    await db.batch([{ type: 'put', key: h.f.key('dframe-store'), value: raw }, { type: 'put', key: Buffer.from('META:https://claude.ai'), value: Buffer.concat([Buffer.from([8, 1, 16]), fixtureVarint(size)]) }]); await db.close()
+    const result = await undo(h.paths, { processes: [] })
+    assert(result.dest, JSON.stringify(result))
+    const after = JSON.parse((await readFixtureSidebar(h)).stores['dframe-store']).state
+    assert.equal(after.interfaceFont, 'system')
+    assert.equal(after.sidebarWidth, 411)
+    assert.deepEqual(after.customGroupsByScope, JSON.parse(before.stores['dframe-store']).state.customGroupsByScope)
+  } finally { await h.close() }
+})
+
+test('sidebar automatic write recovery accepts serialization changes without losing unrelated preferences', () => {
+  const before = sectionFixture({ interfaceFont: 'original' }), source = sectionFixture(sectionLayout()), plan = sectionPlan(source, before)
+  const state = JSON.parse(plan.changes[0].after).state
+  state.interfaceFont = 'system'
+  const current = sectionFixture(state)
+  const recovered = rebaseSidebarPlan(plan, current, { recover: true })
+  assert.equal(recovered.alreadyApplied, true)
+  const undo = rebaseSidebarPlan(plan, current, { undo: true })
+  assert.equal(JSON.parse(undo.plan.changes[0].after).state.interfaceFont, 'system')
+  state.codeSidebarByScope['account/org'].sections[1].collapsed = false
+  assert.throws(() => rebaseSidebarPlan(plan, sectionFixture(state), { undo: true }), error => error.code === 'SIDEBAR_CHANGED')
+})
+
+test('sidebar continuation keeps the prior recovery artifact intact if its new pending marker cannot be saved', async () => {
+  const h = await sidebarMoveFixture(), second = id(8210), nativeWrite = fs.writeFile
+  let rows = desktopFixture(second), quits = 0, time = 0
+  const external = { pid: 900, ppid: 1, started: 'external', executable: '/tmp/claude', ids: [second], worker: true, desktopPid: null }
+  const io = { inspect: () => rows, now: () => time, wait: async ms => { time += ms }, command: async file => {
+    if (file.endsWith('osascript')) { quits++; rows = quits === 1 ? [external] : [] }
+    else rows = [{ ...desktopFixture()[0], pid: 500 + quits * 100, desktopPid: 500 + quits * 100, started: `app-${quits}` }, ...(quits === 1 ? [external] : [])]
+    return { status: 0 }
+  } }
+  try {
+    await h.write(second, [entry('user', 2, null, second)])
+    await h.record('P', second, rehomeRecord())
+    const db = h.f.open(), value = JSON.parse(decodeSidebarString(await db.get(h.f.key('dframe-store'))))
+    value.state.customGroupsByScope[h.scope].assignments[`code:local_${second}`] = 'now'
+    value.state.customGroupsByScope[h.scope].order.now.push(`code:local_${second}`)
+    value.state.codeSidebarByScope[h.scope].sections.find(section => section.id === 'now').members.push(`code:local_${second}`)
+    const bytes = encodeSidebarString(JSON.stringify(value)), size = encodeSidebarString('dframe-store').length + bytes.length
+    await db.batch([{ type: 'put', key: h.f.key('dframe-store'), value: bytes }, { type: 'put', key: Buffer.from('META:https://claude.ai'), value: Buffer.concat([Buffer.from([8, 1, 16]), fixtureVarint(size)]) }]); await db.close()
+    const all = await accounts(h.paths), from = all.find(account => account.account === h.acct.P)
+    const proposed = await executeMove([from], h.to, h.paths, { io })
+    const first = await executeMove([from], h.to, h.paths, { io, approve: proposed.plan.token })
+    assert.equal(first.ok, true, first.reason ?? JSON.stringify(first))
+    assert.equal(first.receipt.held.length, 1)
+    const artifact = path.join(h.paths.state, first.receipt.sidebar.artifact), artifactBefore = await readFile(artifact)
+    rows = rows.filter(row => row.executable.endsWith('/MacOS/Claude'))
+    const next = await finishWorkflow(h.paths, { io })
+    assert(next.plan)
+    let fail = true
+    fs.writeFile = async (file, data, ...args) => {
+      if (fail && path.basename(String(file)).startsWith('sidebar-pending.json.')) { fail = false; throw new Error('synthetic pending marker failure') }
+      return nativeWrite(file, data, ...args)
+    }
+    syncBuiltinESMExports()
+    const refused = await finishWorkflow(h.paths, { io, approve: next.plan.token })
+    fs.writeFile = nativeWrite; syncBuiltinESMExports()
+    assert.equal(refused.ok, false)
+    assert.deepEqual(await readFile(artifact), artifactBefore)
+    const retry = await finishWorkflow(h.paths, { io })
+    assert(retry.plan)
+    const completed = await finishWorkflow(h.paths, { io, approve: retry.plan.token })
+    assert.equal(completed.ok, true, completed.reason ?? JSON.stringify(completed))
+    assert.equal(completed.receipt.sessions.length, 2)
+    const layoutAfter = JSON.parse((await readFixtureSidebar(h)).stores['dframe-store']).state
+    assert.deepEqual(layoutAfter.customGroupsByScope[h.destination].order.now, [`code:local_${SOURCE}`, `code:local_${second}`])
+  } finally { fs.writeFile = nativeWrite; syncBuiltinESMExports(); await h.close() }
+})
+
+test('sidebar Move and Undo preserve routine assignments only with a complete transferred task family', async () => {
+  const h = await taskFamilyFixture(false), scope = `${h.acct.P}/${h.org.P}`, destination = `${h.acct.T}/${h.org.T}`
+  const refs = ['scheduled-task:task_0', 'scheduled-task:task_1', `code:local_${SOURCE}`, `code:local_${h.run}`, `code:local_${h.second}`]
+  const state = {
+    customGroupsByScope: { [scope]: { groups: [{ id: 'routine-group', name: 'Routine work', mode: 'code' }], assignments: Object.fromEntries(refs.map(ref => [ref, 'routine-group'])), order: { 'routine-group': refs } } },
+    codeSidebarByScope: { [scope]: { sections: [{ id: 'pinned', kind: 'pinned', order: 0 }, { id: 'routine-group', kind: 'manual', name: 'Routine work', members: refs, order: 1, collapsed: true }, { id: 'sessions', kind: 'sessions', order: 2 }] } }
+  }
+  const f = await nativeSidebarFixture(state)
+  try {
+    await mkdir(path.dirname(h.paths.sidebar), { recursive: true }); await rename(f.paths.sidebar, h.paths.sidebar); f.paths.sidebar = h.paths.sidebar
+    const before = await readFixtureSidebar(h), { from, to } = await h.selection()
+    const moved = await executeMove([from], to, h.paths, { processes: [] })
+    assert.equal(moved.ok, true, moved.reason ?? JSON.stringify(moved))
+    assert.equal(moved.receipt.taskTransfers.length, 1)
+    const after = JSON.parse((await readFixtureSidebar(h)).stores['dframe-store']).state
+    assert.deepEqual(after.customGroupsByScope[destination].order['routine-group'], refs)
+    assert.equal(after.customGroupsByScope[destination].assignments['scheduled-task:task_0'], 'routine-group')
+    assert((await undo(h.paths, { processes: [] })).dest)
+    assert.deepEqual(await readFixtureSidebar(h), before)
+    assert.deepEqual(JSON.parse(await readFile(h.sourceFile)), h.sourceRegistry)
+  } finally { await f.close(); await fs.rm(h.root, { recursive: true, force: true }) }
 })
