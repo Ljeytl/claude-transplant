@@ -12871,7 +12871,7 @@ test('sidebar automatic mapping preserves Code section and member order while le
   assert.equal(sections[1].ascending, true)
 })
 
-test('sidebar automatic mapping merges existing destination sections and refuses identity or assignment conflicts', () => {
+test('sidebar automatic mapping merges existing destination sections, lets the source win leftover assignments and refuses identity conflicts', () => {
   const state = sectionLayout()
   state.customGroupsByScope['destination/org'] = { groups: [{ id: 'existing', name: 'Existing', mode: 'code' }], assignments: { 'code:existing': 'existing' }, order: { existing: ['code:existing'] } }
   state.codeSidebarByScope['destination/org'] = { sections: [{ id: 'pinned', kind: 'pinned' }, { id: 'existing', kind: 'manual', members: ['code:existing'] }, { id: 'sessions', kind: 'sessions' }] }
@@ -12881,10 +12881,35 @@ test('sidebar automatic mapping merges existing destination sections and refuses
   assert.deepEqual(after.codeSidebarByScope['destination/org'].sections.map(section => section.id), ['pinned', 'existing', 'later', 'now', 'sessions'])
   assert.deepEqual(after.customGroupsByScope['destination/org'].order.existing, ['code:existing'])
   state.customGroupsByScope['destination/org'].assignments['code:one'] = 'existing'
-  assert.throws(() => automaticSectionPlan(sectionFixture(state), ['account/org'], 'destination/org', entries), error => error.code === 'SIDEBAR_CONFLICT')
+  state.customGroupsByScope['destination/org'].order.existing.push('code:one')
+  state.codeSidebarByScope['destination/org'].sections[1].members.push('code:one')
+  const leftover = JSON.parse(automaticSectionPlan(sectionFixture(state), ['account/org'], 'destination/org', entries).changes[0].after).state
+  assert.equal(leftover.customGroupsByScope['destination/org'].assignments['code:one'], 'now')
+  assert.deepEqual(leftover.customGroupsByScope['destination/org'].order, { existing: ['code:existing'], later: [], now: ['code:one'] })
+  const leftoverSections = leftover.codeSidebarByScope['destination/org'].sections
+  assert.deepEqual(leftoverSections.find(section => section.id === 'existing').members, ['code:existing'])
+  assert.deepEqual(leftoverSections.find(section => section.id === 'now').members, ['code:one'])
   delete state.customGroupsByScope['destination/org'].assignments['code:one']
+  state.customGroupsByScope['destination/org'].order.existing.pop()
+  state.codeSidebarByScope['destination/org'].sections[1].members.pop()
   state.customGroupsByScope['destination/org'].groups.push({ id: 'now', name: 'Changed', mode: 'code' })
   assert.throws(() => automaticSectionPlan(sectionFixture(state), ['account/org'], 'destination/org', entries), error => error.code === 'SIDEBAR_CONFLICT')
+})
+
+test('sidebar automatic mapping joins a source section to the destination section with the same name instead of duplicating it', () => {
+  const state = sectionLayout()
+  state.customGroupsByScope['destination/org'] = { groups: [{ id: 'dest-now', name: ' now ', mode: 'code' }, { id: 'dest-later', name: 'Later today', mode: 'code' }], assignments: { 'code:kept': 'dest-now' }, order: { 'dest-now': ['code:kept'] }, orderedGroups: ['dest-now', 'dest-later'] }
+  state.codeSidebarByScope['destination/org'] = { sections: [{ id: 'pinned', kind: 'pinned' }, { id: 'dest-now', kind: 'manual', members: ['code:kept'] }, { id: 'dest-later', kind: 'manual', members: [] }, { id: 'sessions', kind: 'sessions' }] }
+  const entries = [{ scope: 'account/org', from: 'code:one', to: 'code:one' }, { scope: 'account/org', from: 'code:two', to: 'code:two' }]
+  const plan = automaticSectionPlan(sectionFixture(state), ['account/org'], 'destination/org', entries)
+  const target = JSON.parse(plan.changes[0].after).state.customGroupsByScope['destination/org']
+  assert.equal(plan.sectionsAdded, 1)
+  assert.deepEqual(target.groups.map(group => group.id), ['dest-now', 'dest-later', 'later'])
+  assert.deepEqual(target.assignments, { 'code:kept': 'dest-now', 'code:one': 'dest-now', 'code:two': 'later' })
+  assert.deepEqual(target.order['dest-now'], ['code:kept', 'code:one'])
+  const sections = JSON.parse(plan.changes[0].after).state.codeSidebarByScope['destination/org'].sections
+  assert.deepEqual(sections.map(section => section.id), ['pinned', 'dest-now', 'dest-later', 'later', 'sessions'])
+  assert.deepEqual(sections[1].members, ['code:kept', 'code:one'])
 })
 
 test('sidebar automatic mapping preserves empty Code groups, legacy mirrors and routine assignments', () => {

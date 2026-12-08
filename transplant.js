@@ -5746,6 +5746,8 @@ export async function openSidebarStore(paths, io = {}) {
   }
 }
 
+const sectionNameKey = name => String(name ?? '').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '')
+
 export function automaticSectionPlan(snapshot, scopes, destination, entries) {
   validateSectionSnapshot(snapshot)
   const desired = structuredClone(snapshot), store = sectionJson(desired.stores['dframe-store'])
@@ -5760,15 +5762,28 @@ export function automaticSectionPlan(snapshot, scopes, destination, entries) {
     const mapping = new Map(entries.filter(entry => entry.scope === scope).map(entry => [entry.from, entry.to]))
     if ([...mapping].some(([from, to]) => !/^(code|scheduled-task):.+/.test(from) || from.split(':')[0] !== to.split(':')[0]) || new Set(mapping.values()).size !== mapping.size) throw sidebarFailure('Automatic sidebar mappings must identify distinct Code sessions or routines')
     if (!mapping.size) continue
-    const source = groupsByScope[scope]
+    let source = groupsByScope[scope]
     if (!source) continue
-    const sourceSections = sectionsByScope[scope]
+    let sourceSections = sectionsByScope[scope]
     const manualIds = new Set((sourceSections?.sections ?? []).filter(section => section.kind === 'manual').map(section => section.id))
     const codeIds = new Set(Object.entries(source.assignments).filter(([ref]) => /^(code|scheduled-task):/.test(ref)).map(([, id]) => id))
     const assignedIds = new Set(Object.values(source.assignments))
-    const selected = source.groups.filter(group => group.mode === 'code' || group.mode === undefined && (manualIds.has(group.id) || codeIds.has(group.id) || !assignedIds.has(group.id)))
-    const selectedIds = new Set(selected.map(group => group.id))
+    let selected = source.groups.filter(group => group.mode === 'code' || group.mode === undefined && (manualIds.has(group.id) || codeIds.has(group.id) || !assignedIds.has(group.id)))
     if (!selected.length) continue
+    // A source section whose name matches a destination Code section joins it instead of becoming a duplicate
+    const alias = new Map()
+    for (const group of selected) {
+      if (target.groups.some(candidate => candidate.id === group.id)) continue
+      const match = target.groups.find(candidate => (candidate.mode ?? 'code') === (group.mode ?? 'code') && sectionNameKey(candidate.name) && sectionNameKey(candidate.name) === sectionNameKey(group.name) && ![...alias.values()].includes(candidate.id))
+      if (match) alias.set(group.id, match.id)
+    }
+    if (alias.size) {
+      const rename = id => alias.get(id) ?? id
+      selected = selected.map(group => alias.has(group.id) ? target.groups.find(candidate => candidate.id === alias.get(group.id)) : group)
+      source = { ...source, assignments: Object.fromEntries(Object.entries(source.assignments).map(([ref, id]) => [ref, rename(id)])), order: Object.fromEntries(Object.entries(source.order ?? {}).map(([id, refs]) => [rename(id), refs])), ...(source.orderedGroups ? { orderedGroups: source.orderedGroups.map(rename) } : {}) }
+      if (sourceSections) sourceSections = { ...sourceSections, sections: sourceSections.sections.map(section => section.kind === 'manual' ? { ...section, id: rename(section.id) } : section) }
+    }
+    const selectedIds = new Set(selected.map(group => group.id))
     const pristine = target.groups.length === 0 && !targetSections?.sections.some(section => section.kind === 'manual')
     const existingIds = new Set(target.groups.map(group => group.id))
     for (const group of selected) {
@@ -5776,12 +5791,16 @@ export function automaticSectionPlan(snapshot, scopes, destination, entries) {
       if (existing && stable(existing) !== stable(group)) throw sidebarFailure('A destination section has the same identifier but different settings', 'SIDEBAR_CONFLICT')
       if (!existing) { target.groups.push(structuredClone(group)); copied++ }
     }
+    // A moved session is not in the destination yet, so a destination assignment for it is left over from an earlier move: the source's current section wins
+    const stale = new Set()
     for (const [ref, group] of Object.entries(source.assignments)) {
       if (!mapping.has(ref) || !selectedIds.has(group)) continue
       const mapped = mapping.get(ref)
-      if (Object.hasOwn(target.assignments, mapped) && target.assignments[mapped] !== group) throw sidebarFailure('A moved session already belongs to a different destination section', 'SIDEBAR_CONFLICT')
+      if (Object.hasOwn(target.assignments, mapped) && target.assignments[mapped] !== group) stale.add(mapped)
       target.assignments[mapped] = group
     }
+    const kept = id => ref => !stale.has(ref) || target.assignments[ref] === id
+    if (stale.size) target.order = Object.fromEntries(Object.entries(target.order ?? {}).map(([id, refs]) => [id, refs.filter(kept(id))]))
     const incomingOrder = new Map()
     for (const group of selected) {
       const refs = unique([...(Object.hasOwn(source.order, group.id) ? source.order[group.id] : []), ...Object.entries(source.assignments).filter(([, id]) => id === group.id).map(([ref]) => ref)])
@@ -5801,8 +5820,8 @@ export function automaticSectionPlan(snapshot, scopes, destination, entries) {
       const additions = sourceOrder.filter(id => !sectionIds.has(id)).map(id => incomingSections.find(section => section.id === id) ?? (template ? { ...structuredClone(template), id, kind: 'manual', name: selected.find(group => group.id === id).name, members: incomingOrder.get(id) } : null)).filter(Boolean)
       const at = targetSections.sections.findIndex(section => section.kind === 'sessions')
       targetSections.sections.splice(at < 0 ? targetSections.sections.length : at, 0, ...additions)
-      targetSections.sections = targetSections.sections.map(section => section.kind === 'manual' && incomingOrder.has(section.id)
-        ? { ...section, members: unique([...(section.members ?? []), ...incomingOrder.get(section.id)]) } : section)
+      targetSections.sections = targetSections.sections.map(section => section.kind === 'manual' && (incomingOrder.has(section.id) || section.members?.some(ref => stale.has(ref)))
+        ? { ...section, members: unique([...(section.members ?? []).filter(kept(section.id)), ...(incomingOrder.get(section.id) ?? [])]) } : section)
     }
     if (targetSections) targetSections.sections = targetSections.sections.map((section, order) => ({ ...section, order }))
   }
