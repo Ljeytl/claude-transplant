@@ -4870,6 +4870,10 @@ export function executeMove(from, to, paths, options = {}) {
     const initialCloud = saved || existing ? null : options.cloud
     const initial = chosen ? await replan(initialCloud, undefined, approving) : null
     if (options.finish && !canRestartWaiting({ cloudChecks: deferred.receipt.cloudChecks.filter(check => sameAccount(check, saved?.finishAccount ?? options.finishAccount)) }, inspect())) return { nothing: true, ok: true }
+    if (preserveSections && initial && kind === 'move' && !saved && !existing?.receipt.sidebar) {
+      const missing = await missingSidebarSections(paths, initial.inv, initial.target)
+      if (missing?.length) { const failure = missingSectionsFailure(missing); return { ok: false, complete: false, code: failure.code, missing, reason: failure.message } }
+    }
     const plan = saved ?? await restartPlan(initial?.inv ?? null, paths, inspect())
     if (plan && options.moveOnly && preserveSections) return { ok: false, complete: false, code: 'SIDEBAR_RESTART_REQUIRED', reason: 'Sidebar preservation requires the approved Claude Desktop restart' }
     if (plan && options.background) return { pendingLocal: true, ok: true }
@@ -5757,6 +5761,7 @@ export function automaticSectionPlan(snapshot, scopes, destination, entries) {
   let targetSections = structuredClone(sectionsByScope[destination] ?? null)
   const unique = values => [...new Set(values)]
   let copied = 0
+  const added = new Map()
   for (const scope of scopes) {
     if (scope === destination) throw sidebarFailure('Sidebar source and destination must differ')
     const mapping = new Map(entries.filter(entry => entry.scope === scope).map(entry => [entry.from, entry.to]))
@@ -5789,7 +5794,7 @@ export function automaticSectionPlan(snapshot, scopes, destination, entries) {
     for (const group of selected) {
       const existing = target.groups.find(candidate => candidate.id === group.id)
       if (existing && stable(existing) !== stable(group)) throw sidebarFailure('A destination section has the same identifier but different settings', 'SIDEBAR_CONFLICT')
-      if (!existing) { target.groups.push(structuredClone(group)); copied++ }
+      if (!existing) { target.groups.push(structuredClone(group)); copied++; added.set(group.id, group.name) }
     }
     // A moved session is not in the destination yet, so a destination assignment for it is left over from an earlier move: the source's current section wins
     const stale = new Set()
@@ -5839,7 +5844,9 @@ export function automaticSectionPlan(snapshot, scopes, destination, entries) {
     desired.stores['dframe-store'] = JSON.stringify(store)
   }
   const plan = sectionPlan(desired, snapshot)
-  return { ...plan, sectionsAdded: copied }
+  // Claude keeps each account's section list on its server and drops local-only sections, with their chats, when it reopens
+  const missing = [...added].filter(([id]) => target.order?.[id]?.length).map(([, name]) => name)
+  return { ...plan, sectionsAdded: copied, missing }
 }
 
 function sidebarMoveEntries(inv) {
@@ -5932,6 +5939,22 @@ async function sidebarForReceipt(receipt, file, paths) {
 }
 
 const sidebarScope = account => `${account.account}/${account.org}`
+const missingSectionsFailure = missing => Object.assign(sidebarFailure(`Create ${missing.length === 1 ? 'this section' : 'these sections'} in Claude's Code sidebar first (exact names), then Move again: ${missing.join(', ')}`, 'SIDEBAR_SECTIONS_MISSING'), { missing })
+
+// Reads a copy of the sidebar store so the check runs before Claude is asked to quit; null when no consistent copy can be read
+async function missingSidebarSections(paths, inv, to) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const scratch = await mkdtemp(path.join(os.tmpdir(), 'claude-transplant-sidebar-'))
+    try {
+      await cp(paths.sidebar, path.join(scratch, 'leveldb'), { recursive: true, filter: source => path.basename(source) !== 'LOCK' })
+      const store = await openSidebarStore({ ...paths, sidebar: path.join(scratch, 'leveldb') }, { inspect: () => [] })
+      try { return automaticSectionPlan(await store.snapshot(), inv.fromAccounts.map(sidebarScope), sidebarScope(to), sidebarMoveEntries(inv)).missing }
+      finally { await store.close() }
+    } catch { /* Claude compacted the store mid-copy; retry */ }
+    finally { await rm(scratch, { recursive: true, force: true }) }
+  }
+  return null
+}
 const sidebarWritePlan = (snapshot, cumulative) => {
   const stores = { ...snapshot.stores }
   for (const change of cumulative.changes) stores[change.key] = change.after
@@ -6000,6 +6023,7 @@ async function transferWithSidebar(inv, to, paths, report, context = {}, io = {}
     }
     if (!entries.length) return transfer(inv, to, paths, report, context)
     const prospective = automaticSectionPlan(tx.snapshot, tx.fromAccounts.map(sidebarScope), sidebarScope(tx.toAccount), tx.entries)
+    if (prospective.missing.length && !context.existing?.receipt.sidebar) throw missingSectionsFailure(prospective.missing)
     const preview = sidebarWritePlan(current, prospective)
     await native.preview(preview)
     if (!prospective.changes.length && !context.existing?.receipt.sidebar) return transfer(inv, to, paths, report, context)

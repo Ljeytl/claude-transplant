@@ -12926,12 +12926,18 @@ test('sidebar automatic mapping preserves empty Code groups, legacy mirrors and 
   assert.deepEqual(automaticSectionPlan(snapshot, ['account/org'], 'destination/org', []).changes, [])
 })
 
-async function sidebarMoveFixture() {
+async function sidebarMoveFixture({ destinationSections = true } = {}) {
   const h = await home()
   await h.write(SOURCE, [entry('user', 1, null, SOURCE)])
   await h.record('P', SOURCE, rehomeRecord())
   const scope = `${h.acct.P}/${h.org.P}`, destination = `${h.acct.T}/${h.org.T}`
   const state = JSON.parse(JSON.stringify(sectionLayout()).replaceAll('account/org', scope).replaceAll('code:one', `code:local_${SOURCE}`))
+  // Claude only keeps sections its server knows, so a move needs the destination to have them already
+  if (destinationSections) {
+    const source = state.customGroupsByScope[scope], codeGroups = source.groups.filter(group => group.mode === 'code')
+    state.customGroupsByScope[destination] = { groups: structuredClone(codeGroups), assignments: {}, order: {}, orderedGroups: codeGroups.map(group => group.id) }
+    state.codeSidebarByScope[destination] = { ...structuredClone(state.codeSidebarByScope[scope]), sections: state.codeSidebarByScope[scope].sections.map(section => section.kind === 'manual' ? { ...structuredClone(section), members: [] } : structuredClone(section)) }
+  }
   const f = await nativeSidebarFixture(state)
   await mkdir(path.dirname(h.paths.sidebar), { recursive: true })
   await rename(f.paths.sidebar, h.paths.sidebar)
@@ -12970,6 +12976,21 @@ test('sidebar Move preserves real section storage automatically and Undo restore
 })
 
 const existsFixture = file => stat(file).then(() => true, () => false)
+
+test('sidebar Move names the sections the destination lacks and moves nothing until they exist', async () => {
+  const h = await sidebarMoveFixture({ destinationSections: false })
+  try {
+    const before = await readFixtureSidebar(h)
+    const result = await executeMove([h.from], h.to, h.paths, { processes: [] })
+    assert.equal(result.ok, false)
+    assert.equal(result.code, 'SIDEBAR_SECTIONS_MISSING')
+    assert.deepEqual(result.missing, ['Now'])
+    assert.match(result.reason, /Now/)
+    assert.equal(await existsFixture(path.join(h.from.dir, `local_${SOURCE}.json`)), true)
+    assert.equal(await existsFixture(path.join(h.to.dir, `local_${SOURCE}.json`)), false)
+    assert.deepEqual(await readFixtureSidebar(h), before)
+  } finally { await h.close() }
+})
 
 test('sidebar Move requires explicit restart approval even for cold sessions and never moves them before shutdown', async () => {
   const h = await sidebarMoveFixture()
@@ -13295,8 +13316,10 @@ test('sidebar Move and Undo preserve routine assignments only with a complete tr
   const h = await taskFamilyFixture(false), scope = `${h.acct.P}/${h.org.P}`, destination = `${h.acct.T}/${h.org.T}`
   const refs = ['scheduled-task:task_0', 'scheduled-task:task_1', `code:local_${SOURCE}`, `code:local_${h.run}`, `code:local_${h.second}`]
   const state = {
-    customGroupsByScope: { [scope]: { groups: [{ id: 'routine-group', name: 'Routine work', mode: 'code' }], assignments: Object.fromEntries(refs.map(ref => [ref, 'routine-group'])), order: { 'routine-group': refs } } },
-    codeSidebarByScope: { [scope]: { sections: [{ id: 'pinned', kind: 'pinned', order: 0 }, { id: 'routine-group', kind: 'manual', name: 'Routine work', members: refs, order: 1, collapsed: true }, { id: 'sessions', kind: 'sessions', order: 2 }] } }
+    customGroupsByScope: { [scope]: { groups: [{ id: 'routine-group', name: 'Routine work', mode: 'code' }], assignments: Object.fromEntries(refs.map(ref => [ref, 'routine-group'])), order: { 'routine-group': refs } },
+      [destination]: { groups: [{ id: 'routine-group', name: 'Routine work', mode: 'code' }], assignments: {}, order: {} } },
+    codeSidebarByScope: { [scope]: { sections: [{ id: 'pinned', kind: 'pinned', order: 0 }, { id: 'routine-group', kind: 'manual', name: 'Routine work', members: refs, order: 1, collapsed: true }, { id: 'sessions', kind: 'sessions', order: 2 }] },
+      [destination]: { sections: [{ id: 'pinned', kind: 'pinned', order: 0 }, { id: 'routine-group', kind: 'manual', name: 'Routine work', members: [], order: 1, collapsed: true }, { id: 'sessions', kind: 'sessions', order: 2 }] } }
   }
   const f = await nativeSidebarFixture(state)
   try {
